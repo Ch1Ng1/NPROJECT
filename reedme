@@ -1,0 +1,33 @@
+Браво, но изчаках да проверя качването в GitHub и хванах един проблем, който ще ти спести главоболие довечера — подобренията не са в корена на репото, а в подпапка.
+
+Ето какво е станало: при drag & drop в уеб интерфейса си качил самата папка NPROJECT, а не съдържанието ѝ. Резултатът в момента е:
+
+Коренът на репото → старата версия с всички бъгове (тя ще се стартира, ако направиш git clone и python app.py)
+Подпапка NPROJECT/ → новата версия (проверих файл по файл — идентична е с това, което ти дадох)
+Уеб качването е пропуснало и скритите файлове (.env.example, .github/, .gitignore и т.н.) — те са останали само в корена, старите
+
+Оправя се с няколко команди. Отвори Git Bash (идва с Git for Windows) и изпълни:
+
+bash
+git clone https://github.com/Ch1Ng1/NPROJECT.git
+cd NPROJECT
+
+# 1) Изтрий старите файлове от корена (скритите файлове остават)
+git rm -r -q app.py config.py constants.py database.py database.sql \
+  exceptions.py predictor.py utils.py pyproject.toml requirements.txt \
+  requirements-full.txt scripts static templates tests *.md PROJECT_STATUS.txt
+
+# 2) Премести новата версия от подпапката в корена
+for f in NPROJECT/*; do git mv "$f" .; done
+rmdir NPROJECT
+
+# 3) Запиши и качи
+git add -A
+git commit -m "Move improved version to repo root"
+git push
+
+Единствената дреболия след това: .env.example в корена ще остане старият (новият, изчистеният, беше скрит файл и не се е качил). Не е критично — има същите настройки, само е по-разхвърлян. Ако искаш, го обнови от zip-а.
+
+А за довечера, като го пуснеш вкъщи: направи си .env от .env.example с API ключа, pip install -r requirements.txt, по желание MySQL с database.sql (работи и без база — само няма да пази история), и преди старта пусни python -m pytest tests/ -q — ако видиш 42 passed, значи всичко е дошло както трябва. После python app.py и отваряш http://127.0.0.1:5000.
+
+Пиши как е минало!
