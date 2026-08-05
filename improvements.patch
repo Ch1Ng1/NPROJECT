@@ -1,0 +1,3713 @@
+diff --git a/.env.example b/.env.example
+index 6e88b05..9b1e368 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,14 +1,19 @@
+ # Football Predictor Configuration Template
+-# Копирай този файл в .env и попълни правилните стойности
++# Копирай този файл като .env и попълни правилните стойности
+ 
+ # 🔑 API Configuration
+-# Получи ключ от https://www.api-football.com/
++# Получи ключ от https://www.api-football.com/ (api-sports.io)
+ API_FOOTBALL_KEY=your_api_key_here
++API_TIMEOUT=10
++MAX_RETRIES=3
+ 
+ # 📍 Server Configuration
+-HOST=0.0.0.0
++# ВНИМАНИЕ: HOST=0.0.0.0 отваря сървъра към цялата мрежа - за локална
++# разработка използвай 127.0.0.1
++HOST=127.0.0.1
+ PORT=5000
+ FLASK_DEBUG=False
++FORCE_HTTPS=False
+ 
+ # 🗄️ Database Configuration
+ DB_HOST=localhost
+@@ -22,19 +27,6 @@ DB_POOL_SIZE=5
+ CACHE_DURATION=3600
+ MAX_PREDICTIONS=20
+ 
+-# 📝 Logging
++# 📝 Logging (DEBUG/INFO/WARNING/ERROR)
+ LOG_LEVEL=INFO
+ LOG_FILE=logs/app.log
+-
+-# ⏱️ API Settings
+-API_TIMEOUT=10
+-MAX_RETRIES=3
+-# Получете безплатен API ключ от: https://www.football-data.org/client/register
+-FOOTBALL_DATA_KEY=your_football_data_key_here
+-
+-# Flask конфигурация
+-SECRET_KEY=your-secret-key-change-in-production
+-DEBUG=True
+-
+-# Среда (development/production)
+-FLASK_ENV=development
+diff --git a/README.md b/README.md
+index 4bb41a3..7b9914d 100644
+--- a/README.md
++++ b/README.md
+@@ -15,16 +15,16 @@
+ - 🧪 **Готови тестове:** 31 unit/integration теста
+ 
+ ### 🚀 Бърз старт:
+-1. **[ANALYSIS_SUMMARY.md](ANALYSIS_SUMMARY.md)** - Кратко резюме на анализа
+-2. **[PROJECT_REVIEW.md](PROJECT_REVIEW.md)** - Пълен преглед (⭐ ГЛАВЕН ДОКУМЕНТ)
+-3. **[QUICK_START_GUIDE.md](QUICK_START_GUIDE.md)** - Критични поправки за 1 час
++1. **[ANALYSIS_SUMMARY.md](docs/ANALYSIS_SUMMARY.md)** - Кратко резюме на анализа
++2. **[PROJECT_REVIEW.md](docs/PROJECT_REVIEW.md)** - Пълен преглед (⭐ ГЛАВЕН ДОКУМЕНТ)
++3. **[QUICK_START_GUIDE.md](docs/QUICK_START_GUIDE.md)** - Критични поправки за 1 час
+ 
+ ### 📚 Детайлни подобрения:
+-- 🔒 [SECURITY_IMPROVEMENTS.md](SECURITY_IMPROVEMENTS.md) - Сигурност
+-- ⚡ [PERFORMANCE_IMPROVEMENTS.md](PERFORMANCE_IMPROVEMENTS.md) - Производителност
+-- 🎨 [UI_UX_IMPROVEMENTS.md](UI_UX_IMPROVEMENTS.md) - Потребителски опит
+-- 📝 [CODE_QUALITY_IMPROVEMENTS.md](CODE_QUALITY_IMPROVEMENTS.md) - Качество на код
+-- 🚀 [DEPLOYMENT_IMPROVEMENTS.md](DEPLOYMENT_IMPROVEMENTS.md) - Deployment & DevOps
++- 🔒 [SECURITY_IMPROVEMENTS.md](docs/SECURITY_IMPROVEMENTS.md) - Сигурност
++- ⚡ [PERFORMANCE_IMPROVEMENTS.md](docs/PERFORMANCE_IMPROVEMENTS.md) - Производителност
++- 🎨 [UI_UX_IMPROVEMENTS.md](docs/UI_UX_IMPROVEMENTS.md) - Потребителски опит
++- 📝 [CODE_QUALITY_IMPROVEMENTS.md](docs/CODE_QUALITY_IMPROVEMENTS.md) - Качество на код
++- 🚀 [DEPLOYMENT_IMPROVEMENTS.md](docs/DEPLOYMENT_IMPROVEMENTS.md) - Deployment & DevOps
+ - 🧪 [tests/](tests/) - Unit и Integration тестове
+ 
+ ---
+diff --git a/app.py b/app.py
+index 7666b92..2e26d47 100644
+--- a/app.py
++++ b/app.py
+@@ -15,10 +15,9 @@ from flask_limiter import Limiter
+ from flask_limiter.util import get_remote_address
+ from flask_compress import Compress
+ from flask_talisman import Talisman
+-from datetime import datetime, timedelta
++from datetime import datetime
+ import logging
+ import json
+-from functools import wraps
+ from typing import Dict, Any, List, Optional
+ from predictor import SmartPredictor
+ from utils import export_predictions_to_csv, get_high_confidence_predictions
+@@ -34,7 +33,14 @@ if not API_KEY:
+     print("⚠️  ВНИМАНИЕ: API_FOOTBALL_KEY не е задан в .env файла")
+     print("Някои функции няма да работят. Настрой го в .env файла.")
+ 
++# Нужните директории трябва да съществуват ПРЕДИ logging.FileHandler,
++# иначе приложението пада с FileNotFoundError при първо стартиране
++os.makedirs('logs', exist_ok=True)
++os.makedirs('cache', exist_ok=True)
++
+ # Logging конфигурация (безопасно за Windows конзола)
++
++
+ class _StripNonAsciiFilter(logging.Filter):
+     def filter(self, record: logging.LogRecord) -> bool:
+         try:
+@@ -47,12 +53,13 @@ class _StripNonAsciiFilter(logging.Filter):
+             pass
+         return True
+ 
++
+ file_handler = logging.FileHandler('logs/app.log', encoding='utf-8')
+ stream_handler = logging.StreamHandler()
+ stream_handler.addFilter(_StripNonAsciiFilter())
+ 
+ logging.basicConfig(
+-    level=logging.DEBUG,
++    level=getattr(logging, os.getenv('LOG_LEVEL', 'INFO').upper(), logging.INFO),
+     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+     handlers=[file_handler, stream_handler]
+ )
+@@ -99,7 +106,7 @@ CACHE_FILE = 'cache/predictions_cache.json'
+ # Инициализация
+ if not API_KEY:
+     logger.warning("⚠️  API ключ не е конфигуриран. Продължаване без API функционалност.")
+-    
++
+ try:
+     predictor = SmartPredictor(api_key=API_KEY) if API_KEY else None
+ except Exception as e:
+@@ -109,6 +116,7 @@ except Exception as e:
+ # Инициализиране на базата данни
+ db: Optional[DatabaseManager] = None
+ 
++
+ def init_database() -> bool:
+     """Инициализира връзката към базата данни"""
+     global db
+@@ -127,6 +135,8 @@ def init_database() -> bool:
+         return False
+ 
+ # Зареждане на кеш от файл
++
++
+ def _load_cache_from_file():
+     try:
+         if os.path.exists(CACHE_FILE):
+@@ -145,8 +155,10 @@ def _load_cache_from_file():
+     except Exception as e:
+         logger.error(f"❌ Грешка при зареждане на кеш: {e}")
+ 
++
+ _load_cache_from_file()
+ 
++
+ def _is_cache_valid() -> bool:
+     """Проверява дали кешът е все още валиден"""
+     if _predictions_cache['data'] is None or _predictions_cache['timestamp'] is None:
+@@ -154,37 +166,42 @@ def _is_cache_valid() -> bool:
+     elapsed = (datetime.now() - _predictions_cache['timestamp']).total_seconds()
+     return elapsed < _predictions_cache['cache_duration']
+ 
++
+ def _get_cached_predictions() -> List[Dict[str, Any]]:
+-    """Връща кеширани прогнози от базата или праз списък"""
++    """Връща кеширани прогнози (in-memory с TTL, после базата) или празен списък"""
++    # 1) Валиден in-memory кеш (спазва CACHE_DURATION)
++    if _is_cache_valid():
++        logger.info("💾 Използвам in-memory кеширани прогнози")
++        return _predictions_cache['data']
++
++    # 2) Кеш от базата за днешния ден (полезно след рестарт)
+     today = datetime.now().strftime('%Y-%m-%d')
+     if db:
++        cursor = None
+         try:
+             cursor = db.connection.cursor()
+             cursor.execute("SELECT predictions FROM predictions_cache WHERE date = %s", (today,))
+             result = cursor.fetchone()
+-            cursor.close()
+             if result:
+                 predictions = json.loads(result[0])
+                 logger.info(f"💾 Заредени {len(predictions)} прогнози от базата за {today}")
+-                # Зареди в in-memory cache
+                 _predictions_cache['data'] = predictions
+                 _predictions_cache['timestamp'] = datetime.now()
+                 return predictions
+         except Exception as e:
+             logger.error(f"❌ Грешка при четене от кеша: {e}")
+-    
+-    # Fallback to in-memory cache
+-    if _is_cache_valid():
+-        logger.info("💾 Използвам in-memory кеширани прогнози")
+-        return _predictions_cache['data']
++        finally:
++            if cursor:
++                cursor.close()
+     return []
+ 
++
+ def _save_predictions_to_db(predictions: List[Dict[str, Any]]) -> int:
+     """Запазва прогнозите в базата данни"""
+     saved_count = 0
+     if not db:
+         return 0
+-    
++
+     try:
+         for pred in predictions:
+             try:
+@@ -199,16 +216,23 @@ def _save_predictions_to_db(predictions: List[Dict[str, Any]]) -> int:
+                     name=pred.get('away_team', 'Unknown'),
+                     league=pred.get('league', 'Unknown')
+                 )
+-                
++
+                 if not home_team_id or not away_team_id:
+                     continue
+-                
+-                # Добавяне на мач
++
++                # Добавяне на мач - 'kickoff' е пълен ISO timestamp от predictor-а
+                 try:
+-                    match_time = datetime.fromisoformat(pred.get('time', datetime.now().isoformat()))
+-                except:
+-                    match_time = datetime.now()
+-                
++                    match_time = datetime.fromisoformat(pred.get('kickoff', ''))
++                except (ValueError, TypeError):
++                    # Fallback: комбинираме днешната дата с "HH:MM" от 'time'
++                    try:
++                        hh, mm = str(pred.get('time', '')).split(':')
++                        match_time = datetime.now().replace(
++                            hour=int(hh), minute=int(mm), second=0, microsecond=0
++                        )
++                    except (ValueError, TypeError):
++                        match_time = datetime.now()
++
+                 match_id = db.add_match(
+                     api_id=pred.get('match_id', 0),
+                     home_team_id=home_team_id,
+@@ -217,18 +241,18 @@ def _save_predictions_to_db(predictions: List[Dict[str, Any]]) -> int:
+                     league=pred.get('league', 'Unknown'),
+                     status='pending'
+                 )
+-                
++
+                 if not match_id:
+                     continue
+-                
++
+                 # Запазване на прогноза
+                 probs = pred.get('probabilities', {})
+                 pred_data = pred.get('prediction', {})
+-                
++
+                 # Валидация на данни преди запис
+                 home_form = str(pred.get('home_form', ''))[:50]  # Лимит 50 символа
+                 away_form = str(pred.get('away_form', ''))[:50]
+-                
++
+                 prediction_id = db.save_prediction(
+                     match_id=match_id,
+                     home_team_id=home_team_id,
+@@ -252,43 +276,49 @@ def _save_predictions_to_db(predictions: List[Dict[str, Any]]) -> int:
+                     away_avg_goals_against=float(pred.get('away_avg_goals_against', 0)),
+                     match_date=match_time
+                 )
+-                
++
+                 if prediction_id:
+                     saved_count += 1
+                     logger.debug(f"✅ Прогноза съхранена: {pred.get('home_team')} vs {pred.get('away_team')}")
+             except Exception as e:
+                 logger.warning(f"⚠️  Грешка при запис на прогноза: {e}")
+                 continue
+-        
++
+         if saved_count > 0:
+             logger.info(f"✅ Запазени {saved_count} прогнози в базата данни")
+     except Exception as e:
+         logger.error(f"❌ Грешка при запис на прогнози: {e}")
+-    
++
+     return saved_count
+ 
++
+ def _update_predictions_cache(predictions: List[Dict[str, Any]]) -> None:
+     """Актуализира кеша на прогнозите"""
+     logger.info(f"🔄 Започвам актуализиране на кеш с {len(predictions)} прогнози")
+     _predictions_cache['data'] = predictions
+     _predictions_cache['timestamp'] = datetime.now()
+     logger.info(f"💾 Кеш актуализиран с {len(predictions)} прогнози")
+-    
++
+     # Запис в базата данни за деня
+     if db and predictions:
+         today = datetime.now().strftime('%Y-%m-%d')
++        cursor = None
+         try:
++            payload = json.dumps(predictions, ensure_ascii=False)
+             cursor = db.connection.cursor()
+             cursor.execute(
+-                "INSERT INTO predictions_cache (date, predictions) VALUES (%s, %s) ON DUPLICATE KEY UPDATE predictions = %s",
+-                (today, json.dumps(predictions), json.dumps(predictions))
++                "INSERT INTO predictions_cache (date, predictions) VALUES (%s, %s) "
++                "ON DUPLICATE KEY UPDATE predictions = %s",
++                (today, payload, payload)
+             )
+             db.connection.commit()
+-            cursor.close()
+             logger.info(f"💾 Прогнози записани в базата за {today} - {len(predictions)} мача")
+         except Exception as e:
+             logger.error(f"❌ Грешка при запис в predictions_cache: {e}")
+-    
++        finally:
++            if cursor:
++                cursor.close()
++
+     # Запис в файл
+     try:
+         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+@@ -301,11 +331,12 @@ def _update_predictions_cache(predictions: List[Dict[str, Any]]) -> None:
+         logger.info(f"💾 Кеш записан във файл: {CACHE_FILE}")
+     except Exception as e:
+         logger.error(f"❌ Грешка при запис на кеш във файл: {e}")
+-    
++
+     # Запис на прогнозите в базата данни
+     if db and predictions:
+         _save_predictions_to_db(predictions)
+ 
++
+ @app.route('/')
+ def index() -> str:
+     """Главна страница"""
+@@ -315,12 +346,13 @@ def index() -> str:
+         logger.error(f"❌ Грешка при зареждане на главна страница: {e}")
+         return "Грешка при зареждане на страницата", 500
+ 
++
+ @app.route('/api/predictions')
+ @limiter.limit("10 per minute")
+ def get_predictions() -> tuple[Response, int]:
+     """
+     Връща прогнози за днес с кеширане
+-    
++
+     Returns:
+         JSON response с прогнози или грешка
+     """
+@@ -332,14 +364,14 @@ def get_predictions() -> tuple[Response, int]:
+                 'success': False,
+                 'error': 'API ключ не е конфигуриран. Настрой API_FOOTBALL_KEY в .env файла.'
+             }), 400
+-        
++
+         # Проверяване на predictor
+         if not predictor:
+             return jsonify({
+                 'success': False,
+                 'error': 'Прогнозаторът не е инициализиран. Проверете логовете.'
+             }), 500
+-        
++
+         # Използвай кеширани прогнози ако са валидни
+         cached = _get_cached_predictions()
+         if cached:
+@@ -349,18 +381,18 @@ def get_predictions() -> tuple[Response, int]:
+                 'predictions': cached,
+                 'source': 'cache'
+             }), 200
+-        
++
+         # Генериране на нови прогнози
+         logger.info("📊 Генериране на нови прогнози...")
+         logger.info("DEBUG: Generating fresh predictions...")
+         predictions = predictor.get_today_predictions()
+         logger.info(f"DEBUG: Generated predictions, type: {type(predictions)}")
+-        
++
+         if predictions is None:
+             predictions = []
+-        
++
+         logger.info(f"DEBUG: Generated {len(predictions)} predictions")
+-        
++
+         if not predictions:
+             logger.warning("⚠️  Няма прогнози за днес")
+             return jsonify({
+@@ -368,17 +400,17 @@ def get_predictions() -> tuple[Response, int]:
+                 'error': 'Няма достъпни мачове за прогноза днес',
+                 'total': 0
+             }), 200
+-        
++
+         # Кеширане на резултата
+         _update_predictions_cache(predictions)
+-        
++
+         return jsonify({
+             'success': True,
+             'total': len(predictions),
+             'predictions': predictions,
+             'source': 'fresh'
+         }), 200
+-        
++
+     except ValueError as e:
+         logger.error(f"❌ Валидационна грешка: {e}")
+         return jsonify({
+@@ -392,16 +424,22 @@ def get_predictions() -> tuple[Response, int]:
+             'error': 'Грешка при генериране на прогнози. Опитай отново по-късно.'
+         }), 503
+ 
++
+ @app.route('/api/stats')
+ @limiter.limit("10 per minute")
+ def get_stats() -> tuple[Response, int]:
+     """
+     Връща статистики за системата
+-    
++
+     Returns:
+         JSON response със статистики
+     """
+     try:
++        if not predictor:
++            return jsonify({
++                'success': False,
++                'error': 'Прогнозаторът не е инициализиран (липсва API ключ)'
++            }), 503
+         stats = predictor.get_stats()
+         stats['cache_valid'] = _is_cache_valid()
+         if _predictions_cache['timestamp']:
+@@ -411,33 +449,57 @@ def get_stats() -> tuple[Response, int]:
+         logger.error(f"Грешка при генериране на статистики: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.route('/api/refresh')
+ @limiter.limit("5 per minute")
+ def refresh_cache() -> tuple[Response, int]:
+     """
+     Принудително обновяване на кеша
+-    
++
+     Returns:
+         JSON response със статус
+     """
+     try:
+         _predictions_cache['data'] = None
+         _predictions_cache['timestamp'] = None
+-        logger.info("🔄 Кеш очищен, новите прогнози ще бъдат генерирани при следващата заявка")
++
++        # Изтриване на дневния кеш от базата (иначе се презарежда веднага)
++        if db:
++            cursor = None
++            try:
++                today = datetime.now().strftime('%Y-%m-%d')
++                cursor = db.connection.cursor()
++                cursor.execute("DELETE FROM predictions_cache WHERE date = %s", (today,))
++                db.connection.commit()
++            except Exception as e:
++                logger.warning(f"⚠️  Кешът в базата не можа да бъде изтрит: {e}")
++            finally:
++                if cursor:
++                    cursor.close()
++
++        # Изтриване на файловия кеш
++        try:
++            if os.path.exists(CACHE_FILE):
++                os.remove(CACHE_FILE)
++        except OSError as e:
++            logger.warning(f"⚠️  Файловият кеш не можа да бъде изтрит: {e}")
++
++        logger.info("🔄 Кешът е изчистен, новите прогнози ще бъдат генерирани при следващата заявка")
+         return jsonify({
+             'success': True,
+-            'message': 'Кеш очищен успешно'
++            'message': 'Кешът е изчистен успешно'
+         }), 200
+     except Exception as e:
+-        logger.error(f"Грешка при очищаване на кеша: {e}")
++        logger.error(f"Грешка при изчистване на кеша: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.route('/api/export/csv')
+ @limiter.limit("5 per minute")
+ def export_csv() -> tuple[Response, int]:
+     """
+     Експортира текущите прогнози като CSV
+-    
++
+     Returns:
+         CSV файл за сваляне
+     """
+@@ -447,34 +509,35 @@ def export_csv() -> tuple[Response, int]:
+         if cached:
+             predictions = cached
+         else:
+-            if not API_KEY:
++            if not API_KEY or not predictor:
+                 return jsonify({'error': 'API ключ не е конфигуриран'}), 400
+             predictions = predictor.get_today_predictions()
+             _update_predictions_cache(predictions)
+-        
++
+         # Експортиране в CSV
+         csv_content = export_predictions_to_csv(predictions)
+-        
++
+         if not csv_content:
+             return jsonify({'error': 'Няма прогнози за експортиране'}), 400
+-        
++
+         response = Response(csv_content, mimetype='text/csv')
+         response.headers['Content-Disposition'] = f'attachment; filename=predictions_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv'
+         response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+-        
++
+         logger.info(f"📥 Експортирани прогнози в CSV формат")
+         return response, 200
+-        
++
+     except Exception as e:
+         logger.error(f"Грешка при експортиране: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.route('/api/high-confidence')
+ @limiter.limit("10 per minute")
+ def get_high_confidence() -> tuple[Response, int]:
+     """
+     Връща само прогнози със висока увереност (>=60%)
+-    
++
+     Returns:
+         JSON response с филтрирани прогнози
+     """
+@@ -484,32 +547,35 @@ def get_high_confidence() -> tuple[Response, int]:
+                 'success': False,
+                 'error': 'API ключ не е конфигуриран'
+             }), 400
+-        
++
+         cached = _get_cached_predictions()
+         if cached:
+             predictions = cached
+         else:
++            if not predictor:
++                return jsonify({'success': False, 'error': 'Прогнозаторът не е инициализиран'}), 503
+             predictions = predictor.get_today_predictions()
+             _update_predictions_cache(predictions)
+-        
++
+         high_conf = get_high_confidence_predictions(predictions)
+-        
++
+         return jsonify({
+             'success': True,
+             'total': len(high_conf),
+             'predictions': high_conf
+         }), 200
+-        
++
+     except Exception as e:
+         logger.error(f"Грешка при филтриране: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.route('/api/accuracy')
+ @limiter.limit("10 per minute")
+ def get_accuracy() -> tuple[Response, int]:
+     """
+     Връща точност на прогнозите за последния период
+-    
++
+     Returns:
+         JSON response със статистики за точност
+     """
+@@ -519,14 +585,14 @@ def get_accuracy() -> tuple[Response, int]:
+                 'success': False,
+                 'error': 'База данни не е инициализирана'
+             }), 503
+-        
++
+         # Точност за последния месец
+         accuracy_30 = db.get_prediction_accuracy(days=30)
+         # Точност за последната седмица
+         accuracy_7 = db.get_prediction_accuracy(days=7)
+         # Точност за последния ден
+         accuracy_1 = db.get_prediction_accuracy(days=1)
+-        
++
+         return jsonify({
+             'success': True,
+             'accuracy': {
+@@ -535,17 +601,18 @@ def get_accuracy() -> tuple[Response, int]:
+                 'last_24_hours': accuracy_1
+             }
+         }), 200
+-        
++
+     except Exception as e:
+         logger.error(f"Грешка при получаване на точност: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.route('/api/database/stats')
+ @limiter.limit("5 per minute")
+ def get_database_stats() -> tuple[Response, int]:
+     """
+     Връща статистики за базата данни
+-    
++
+     Returns:
+         JSON response със статистики за съхранено
+     """
+@@ -556,36 +623,37 @@ def get_database_stats() -> tuple[Response, int]:
+                 'error': 'База данни не е свързана',
+                 'status': 'disconnected'
+             }), 503
+-        
+-        # Получи броя на записите в各и таблица
++
++        # Броят на записите за всяка таблица (само от фиксиран whitelist)
+         cursor = db.connection.cursor()
+-        
++
+         stats = {}
+-        valid_tables = {'teams', 'matches', 'predictions', 'team_statistics'}
+-        for table in ['teams', 'matches', 'predictions', 'team_statistics']:
+-            if table not in valid_tables:
+-                raise ValueError(f"Невалидна таблица: {table}")
+-            cursor.execute("SELECT COUNT(*) FROM " + table)
+-            count = cursor.fetchone()[0]
+-            stats[table] = count
+-        
++        try:
++            for table in ('teams', 'matches', 'predictions', 'team_statistics'):
++                cursor.execute("SELECT COUNT(*) FROM " + table)  # nosec - фиксиран списък
++                stats[table] = cursor.fetchone()[0]
++        finally:
++            cursor.close()
++
+         return jsonify({
+             'success': True,
+             'status': 'connected',
+             'database': 'football_predictor',
+             'statistics': stats
+         }), 200
+-        
++
+     except Exception as e:
+         logger.error(f"Грешка при получаване на статистики за базата: {e}")
+         return jsonify({'error': str(e)}), 500
+ 
++
+ @app.errorhandler(500)
+ def internal_error(error: Any) -> tuple[Response, int]:
+     """Обработка на 500 грешки"""
+     logger.error(f"500 Вътрешна сърверна грешка: {error}")
+     return jsonify({'error': 'Вътрешна сърверна грешка'}), 500
+ 
++
+ @app.errorhandler(404)
+ def not_found_error(error: Any) -> tuple[Response, int]:
+     """Обработка на 404 грешки"""
+@@ -594,25 +662,25 @@ def not_found_error(error: Any) -> tuple[Response, int]:
+         return jsonify({'error': 'Endpoint не е намерен', 'success': False}), 404
+     return render_template('404.html'), 404
+ 
++
+ @app.errorhandler(429)
+ def rate_limit_error(error: Any) -> tuple[Response, int]:
+     """Обработка на rate limiting грешки"""
+     return jsonify({'error': 'Твърде много заявки. Опитайте по-късно.', 'success': False}), 429
+ 
++
+ if __name__ == '__main__':
+-    # Създавање на logs директория
+-    os.makedirs('logs', exist_ok=True)
+-    
++
+     logger.info("🚀 Стартиране на Smart Football Predictor")
+     logger.info(f"📍 Сървър: http://0.0.0.0:5000")
+     logger.info(f"🔑 API конфигурирано: {bool(API_KEY)}")
+-    
++
+     # Инициализирање на базата данни
+     if init_database():
+         logger.info("✅ База данни инициализирана")
+     else:
+         logger.warning("⚠️  База данни не е инициализирана - някои функции няма да работят")
+-    
++
+     try:
+         app.run(
+             debug=os.getenv('FLASK_DEBUG', 'False').lower() == 'true',
+diff --git a/config.py b/config.py
+index 7694a84..80cf304 100644
+--- a/config.py
++++ b/config.py
+@@ -4,7 +4,6 @@
+ """
+ import os
+ from dotenv import load_dotenv
+-from typing import Optional
+ import logging
+ 
+ load_dotenv()
+@@ -14,17 +13,17 @@ logger = logging.getLogger(__name__)
+ 
+ class Config:
+     """Основна конфигурация"""
+-    
++
+     # Flask
+     DEBUG = os.getenv('FLASK_DEBUG', 'False').lower() == 'true'
+     HOST = os.getenv('HOST', '0.0.0.0')
+     PORT = int(os.getenv('PORT', 5000))
+-    
++
+     # API Configuration
+     API_KEY = os.getenv('API_FOOTBALL_KEY', '').strip()
+     API_TIMEOUT = int(os.getenv('API_TIMEOUT', 10))
+     MAX_RETRIES = int(os.getenv('MAX_RETRIES', 3))
+-    
++
+     # Database Configuration
+     DB_HOST = os.getenv('DB_HOST', 'localhost')
+     DB_USER = os.getenv('DB_USER', 'root')
+@@ -32,36 +31,36 @@ class Config:
+     DB_NAME = os.getenv('DB_NAME', 'football_predictor')
+     DB_PORT = int(os.getenv('DB_PORT', 3306))
+     DB_POOL_SIZE = int(os.getenv('DB_POOL_SIZE', 5))
+-    
++
+     # Cache Configuration
+     CACHE_DURATION = int(os.getenv('CACHE_DURATION', 3600))  # 1 час
+     MAX_PREDICTIONS = int(os.getenv('MAX_PREDICTIONS', 20))
+-    
++
+     # Logging
+     LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
+     LOG_FILE = os.getenv('LOG_FILE', 'logs/app.log')
+-    
++
+     @classmethod
+     def validate(cls) -> bool:
+         """Валидира конфигурацията"""
+         errors = []
+-        
++
+         if not cls.API_KEY:
+             errors.append("❌ API_FOOTBALL_KEY не е задан в .env файла")
+-        
++
+         if cls.PORT < 1000 or cls.PORT > 65535:
+             errors.append(f"❌ PORT {cls.PORT} е извън допустимия диапазон (1000-65535)")
+-        
++
+         if cls.DB_PORT < 1000 or cls.DB_PORT > 65535:
+             errors.append(f"❌ DB_PORT {cls.DB_PORT} е извън допустимия диапазон (1000-65535)")
+-        
++
+         if errors:
+             for error in errors:
+                 logger.warning(error)
+             return False
+-        
++
+         return True
+-    
++
+     @classmethod
+     def get_db_config(cls) -> dict:
+         """Връща конфигурацията за базата данни"""
+@@ -75,7 +74,7 @@ class Config:
+             'pool_size': cls.DB_POOL_SIZE,
+             'pool_reset_session': True
+         }
+-    
++
+     @classmethod
+     def get_api_headers(cls) -> dict:
+         """Връща headers за API заявките"""
+@@ -83,7 +82,7 @@ class Config:
+             'x-apisports-key': cls.API_KEY,
+             'User-Agent': 'SmartFootballPredictor/2.0'
+         }
+-    
++
+     @classmethod
+     def log_config(cls) -> None:
+         """Логира текущата конфигурация (без чувствителни данни)"""
+diff --git a/constants.py b/constants.py
+index 58d2265..70462cf 100644
+--- a/constants.py
++++ b/constants.py
+@@ -25,5 +25,14 @@ MAX_FIXTURES: int = 50
+ # Database Constants
+ VALID_TABLES = {"teams", "matches", "predictions", "team_statistics"}
+ 
+-# Season
+-CURRENT_SEASON: str = "2024"
++# Season (европейски сезон: от юли нататък е текущата година)
++from datetime import date as _date
++
++
++def get_current_season() -> int:
++    """Връща текущия футболен сезон за api-sports (2026/27 -> 2026)."""
++    today = _date.today()
++    return today.year if today.month >= 7 else today.year - 1
++
++
++CURRENT_SEASON: int = get_current_season()
+diff --git a/database.py b/database.py
+index 90b295f..3fc0d4d 100644
+--- a/database.py
++++ b/database.py
+@@ -3,10 +3,10 @@
+ Всички операции за съхранение и четене на данни от таблиците
+ """
+ import mysql.connector
+-from mysql.connector import Error, pooling
+-from typing import List, Dict, Optional, Any, Tuple
++from mysql.connector import Error
++from typing import List, Dict, Optional, Any
+ import logging
+-from datetime import datetime, timedelta
++from datetime import datetime
+ from dotenv import load_dotenv
+ import os
+ import re
+@@ -15,9 +15,10 @@ load_dotenv()
+ 
+ logger = logging.getLogger(__name__)
+ 
++
+ class DatabaseManager:
+     """Управление на MySQL базата данни с connection pooling"""
+-    
++
+     def __init__(
+         self,
+         host: str = os.getenv('DB_HOST', 'localhost'),
+@@ -37,7 +38,7 @@ class DatabaseManager:
+             'pool_size': 5,
+             'pool_reset_session': True
+         }
+-        
++
+         self.connection = None
+         try:
+             self.connection = mysql.connector.connect(**self.config)
+@@ -52,19 +53,20 @@ class DatabaseManager:
+         except Error as e:
+             logger.error(f"❌ Грешка при свързване към базата: {e}")
+             self.connection = None
+-    
++
+     def close(self):
+         """Затва връзката"""
+         if self.connection and self.connection.is_connected():
+             self.connection.close()
+             logger.info("Връзка затворена")
+-    
++
+     def _execute_query(self, query: str, params: tuple = None) -> Optional[Any]:
+         """Изпълнява SELECT запитване"""
+         if not self.connection:
+             logger.error("Нямаме връзка към базата")
+             return None
+-        
++
++        cursor = None
+         try:
+             cursor = self.connection.cursor(dictionary=True)
+             cursor.execute(query, params or ())
+@@ -72,13 +74,17 @@ class DatabaseManager:
+         except Error as e:
+             logger.error(f"Грешка при запитване: {e}")
+             return None
+-    
++        finally:
++            if cursor:
++                cursor.close()
++
+     def _insert_update_delete(self, query: str, params: tuple = None) -> bool:
+         """Изпълнява INSERT/UPDATE/DELETE запитване"""
+         if not self.connection:
+             logger.error("Нямаме връзка към базата")
+             return False
+-        
++
++        cursor = None
+         try:
+             cursor = self.connection.cursor()
+             cursor.execute(query, params or ())
+@@ -88,22 +94,36 @@ class DatabaseManager:
+             logger.error(f"Грешка при операция: {e}")
+             self.connection.rollback()
+             return False
++        finally:
++            if cursor:
++                cursor.close()
+ 
+     def _ensure_schema(self) -> None:
+         """Проверява и коригира дължините на колони при нужда"""
+         if not self.connection or not self.connection.is_connected():
+             logger.error("❌ База данни не е свързана")
+             return
+-        
++
+         try:
+             cursor = self.connection.cursor(dictionary=True)
+-            
++
++            # Таблица за дневния кеш на прогнозите - app.py я ползва,
++            # но липсваше в database.sql и кешът в базата никога не работеше
++            cursor.execute("""
++                CREATE TABLE IF NOT EXISTS predictions_cache (
++                    date DATE PRIMARY KEY,
++                    predictions LONGTEXT NOT NULL,
++                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
++                        ON UPDATE CURRENT_TIMESTAMP
++                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
++            """)
++
+             # Проверка на home_form и away_form размер
+             cursor.execute("SHOW COLUMNS FROM predictions LIKE 'home_form'")
+             home_col = cursor.fetchone()
+             cursor.execute("SHOW COLUMNS FROM predictions LIKE 'away_form'")
+             away_col = cursor.fetchone()
+-            
++
+             def _varchar_len(col: dict) -> Optional[int]:
+                 if not col or 'Type' not in col:
+                     return None
+@@ -129,14 +149,14 @@ class DatabaseManager:
+                 self.connection.commit()
+                 cursor.close()
+                 logger.info("✅ Актуализирана дължина на колоните home_form/away_form до VARCHAR(100)")
+-            
++
+             # Проверка за новите колони expected_yellow_cards и expected_corners
+             cursor = self.connection.cursor(dictionary=True)
+             cursor.execute("SHOW COLUMNS FROM predictions LIKE 'expected_yellow_cards'")
+             yellow_cards_col = cursor.fetchone()
+             cursor.execute("SHOW COLUMNS FROM predictions LIKE 'expected_corners'")
+             corners_col = cursor.fetchone()
+-            
++
+             # Добавяне на новите колони ако липсват
+             if not yellow_cards_col or not corners_col:
+                 alter_sql_parts = []
+@@ -144,7 +164,7 @@ class DatabaseManager:
+                     alter_sql_parts.append("ADD COLUMN expected_yellow_cards DECIMAL(5,2) DEFAULT 1.8")
+                 if not corners_col:
+                     alter_sql_parts.append("ADD COLUMN expected_corners DECIMAL(5,2) DEFAULT 4.2")
+-                
++
+                 if alter_sql_parts:
+                     alter_sql = "ALTER TABLE predictions " + ", ".join(alter_sql_parts)
+                     cursor = self.connection.cursor()
+@@ -152,26 +172,13 @@ class DatabaseManager:
+                     self.connection.commit()
+                     cursor.close()
+                     logger.info(f"✅ Добавени нови колони: {', '.join(alter_sql_parts)}")
+-            
+-            # Създаване на таблица за кеш на прогнози
+-            cursor = self.connection.cursor()
+-            cursor.execute("""
+-            CREATE TABLE IF NOT EXISTS predictions_cache (
+-                date DATE PRIMARY KEY,
+-                predictions JSON NOT NULL,
+-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+-            )
+-            """)
+-            self.connection.commit()
+-            cursor.close()
+-            logger.info("✅ Създадена таблица predictions_cache")
+-            
++
+             cursor.close()
+         except Exception as e:
+             logger.error(f"❌ Грешка при актуализация на схема: {e}")
+-    
++
+     # ===== ОПЕРАЦИИ СЪС ОТБОРИТЕ =====
+-    
++
+     def add_team(self, api_id: int, name: str, league: str, country: str = None) -> Optional[int]:
+         """Добавя отбор в базата"""
+         query = """
+@@ -187,7 +194,7 @@ class DatabaseManager:
+             )
+             return result[0]['team_id'] if result else None
+         return None
+-    
++
+     def get_team_id(self, api_id: int) -> Optional[int]:
+         """Получава team_id по api_id"""
+         result = self._execute_query(
+@@ -195,7 +202,7 @@ class DatabaseManager:
+             (api_id,)
+         )
+         return result[0]['team_id'] if result else None
+-    
++
+     def get_team(self, team_id: int) -> Optional[Dict]:
+         """Получава информация за отбор"""
+         result = self._execute_query(
+@@ -203,9 +210,9 @@ class DatabaseManager:
+             (team_id,)
+         )
+         return result[0] if result else None
+-    
++
+     # ===== ОПЕРАЦИИ С МАЧОВЕ =====
+-    
++
+     def add_match(
+         self,
+         api_id: int,
+@@ -219,10 +226,10 @@ class DatabaseManager:
+     ) -> Optional[int]:
+         """Добавя мач в базата"""
+         query = """
+-        INSERT INTO matches (api_id, home_team_id, away_team_id, match_date, league, 
++        INSERT INTO matches (api_id, home_team_id, away_team_id, match_date, league,
+                            home_goals, away_goals, status)
+         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+-        ON DUPLICATE KEY UPDATE status=VALUES(status), home_goals=VALUES(home_goals), 
++        ON DUPLICATE KEY UPDATE status=VALUES(status), home_goals=VALUES(home_goals),
+                                  away_goals=VALUES(away_goals)
+         """
+         if self._insert_update_delete(query, (
+@@ -235,11 +242,11 @@ class DatabaseManager:
+             )
+             return result[0]['match_id'] if result else None
+         return None
+-    
++
+     def get_team_last_matches(self, team_id: int, limit: int = 5) -> List[Dict]:
+         """Получава последните мачове на отбор"""
+         query = """
+-        SELECT m.*, 
++        SELECT m.*,
+                t1.name as home_team_name, t2.name as away_team_name
+         FROM matches m
+         JOIN teams t1 ON m.home_team_id = t1.team_id
+@@ -250,9 +257,9 @@ class DatabaseManager:
+         LIMIT %s
+         """
+         return self._execute_query(query, (team_id, team_id, limit)) or []
+-    
++
+     # ===== ОПЕРАЦИИ СА СТАТИСТИКА НА ОТБОРИТЕ =====
+-    
++
+     def add_team_stats(
+         self,
+         team_id: int,
+@@ -274,9 +281,9 @@ class DatabaseManager:
+     ) -> bool:
+         """Добавя статистика на отбор за конкретен мач"""
+         query = """
+-        INSERT INTO team_statistics 
++        INSERT INTO team_statistics
+         (team_id, match_id, goals_for, goals_against, result, shots, shots_on_target,
+-         possession, passes, accuracy, fouls, yellow_cards, red_cards, 
++         possession, passes, accuracy, fouls, yellow_cards, red_cards,
+          expected_goals, expected_goals_against, match_date)
+         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         """
+@@ -285,7 +292,7 @@ class DatabaseManager:
+             possession, passes, accuracy, fouls, yellow_cards, red_cards,
+             expected_goals, expected_goals_against, match_date
+         ))
+-    
++
+     def get_team_stats_last_5(self, team_id: int) -> List[Dict]:
+         """Получава статистика на отбор за последните 5 мача"""
+         query = """
+@@ -295,11 +302,11 @@ class DatabaseManager:
+         LIMIT 5
+         """
+         return self._execute_query(query, (team_id,)) or []
+-    
++
+     def calculate_team_averages(self, team_id: int, matches: int = 5) -> Dict[str, float]:
+         """Изчислява средни статистики на отбор"""
+         stats = self.get_team_stats_last_5(team_id)
+-        
++
+         if not stats:
+             return {
+                 'avg_goals_for': 0,
+@@ -308,13 +315,13 @@ class DatabaseManager:
+                 'avg_possession': 0,
+                 'avg_xg': 0
+             }
+-        
++
+         avg_goals_for = sum(s['goals_for'] or 0 for s in stats) / len(stats)
+         avg_goals_against = sum(s['goals_against'] or 0 for s in stats) / len(stats)
+         avg_shots = sum(s['shots'] or 0 for s in stats) / len(stats)
+         avg_possession = sum(s['possession'] or 0 for s in stats) / len(stats)
+         avg_xg = sum(s['expected_goals'] or 0 for s in stats) / len(stats)
+-        
++
+         return {
+             'avg_goals_for': round(avg_goals_for, 2),
+             'avg_goals_against': round(avg_goals_against, 2),
+@@ -322,15 +329,15 @@ class DatabaseManager:
+             'avg_possession': round(avg_possession, 2),
+             'avg_xg': round(avg_xg, 2)
+         }
+-    
++
+     def get_team_form(self, team_id: int) -> str:
+         """Получава форма на отбор (последните 5 мача) - WDWDL"""
+         stats = self.get_team_stats_last_5(team_id)
+         form = ''.join([s['result'] for s in stats])
+         return form
+-    
++
+     # ===== ОПЕРАЦИИ С ПРОГНОЗИ =====
+-    
++
+     def save_prediction(
+         self,
+         match_id: int,
+@@ -358,7 +365,7 @@ class DatabaseManager:
+         """Запазва прогноза за мач със всички статистики"""
+         query = """
+         INSERT INTO predictions
+-        (match_id, home_team_id, away_team_id, home_elo, away_elo, 
++        (match_id, home_team_id, away_team_id, home_elo, away_elo,
+          probability_home, probability_draw, probability_away,
+          prediction_bet, confidence, expected_goals, over_25_probability,
+          expected_yellow_cards, expected_corners,
+@@ -381,7 +388,7 @@ class DatabaseManager:
+             )
+             return result[0]['prediction_id'] if result else None
+         return None
+-    
++
+     def update_prediction_result(
+         self,
+         prediction_id: int,
+@@ -399,11 +406,11 @@ class DatabaseManager:
+         return self._insert_update_delete(query, (
+             actual_result, actual_goals_home, actual_goals_away, was_correct, prediction_id
+         ))
+-    
++
+     def get_predictions_today(self) -> List[Dict]:
+         """Получава всички прогнози за днес"""
+         query = """
+-        SELECT p.*, 
++        SELECT p.*,
+                t1.name as home_team_name, t2.name as away_team_name
+         FROM predictions p
+         JOIN teams t1 ON p.home_team_id = t1.team_id
+@@ -412,11 +419,11 @@ class DatabaseManager:
+         ORDER BY p.match_date
+         """
+         return self._execute_query(query) or []
+-    
++
+     def get_prediction_accuracy(self, days: int = 7) -> Dict[str, Any]:
+         """Изчислява точност на прогнозите за последния период"""
+         query = """
+-        SELECT 
++        SELECT
+             COUNT(*) as total_predictions,
+             SUM(CASE WHEN was_correct = 1 THEN 1 ELSE 0 END) as correct_predictions,
+             ROUND(SUM(CASE WHEN was_correct = 1 THEN 1 ELSE 0 END) / COUNT(*) * 100, 2) as accuracy_rate,
+@@ -428,9 +435,9 @@ class DatabaseManager:
+         """
+         result = self._execute_query(query, (days,))
+         return result[0] if result else None
+-    
++
+     # ===== ОПЕРАЦИИ С ELO РЕЙТИНГИ =====
+-    
++
+     def save_elo_change(
+         self,
+         team_id: int,
+@@ -445,7 +452,7 @@ class DatabaseManager:
+         """
+         elo_change = new_elo - old_elo
+         return self._insert_update_delete(query, (team_id, match_id, old_elo, new_elo, elo_change))
+-    
++
+     def get_team_elo_history(self, team_id: int, limit: int = 10) -> List[Dict]:
+         """Получава история на ELO рейтинг на отбор"""
+         query = """
+@@ -455,9 +462,9 @@ class DatabaseManager:
+         LIMIT %s
+         """
+         return self._execute_query(query, (team_id, limit)) or []
+-    
++
+     # ===== ОПЕРАЦИИ С H2H СТАТИСТИКА =====
+-    
++
+     def update_h2h_stats(
+         self,
+         team_a_id: int,
+@@ -471,7 +478,7 @@ class DatabaseManager:
+             "SELECT h2h_id FROM h2h_statistics WHERE team_a_id = %s AND team_b_id = %s",
+             (team_a_id, team_b_id)
+         )
+-        
++
+         if result:
+             # Актуализиране
+             query = """
+@@ -485,14 +492,14 @@ class DatabaseManager:
+         else:
+             # Въвеждане
+             query = """
+-            INSERT INTO h2h_statistics (team_a_id, team_b_id, total_matches, 
++            INSERT INTO h2h_statistics (team_a_id, team_b_id, total_matches,
+                                        team_a_goals_for, team_a_goals_against)
+             VALUES (%s, %s, 1, %s, %s)
+             """
+             self._insert_update_delete(query, (team_a_id, team_b_id, team_a_goals, team_b_goals))
+-        
++
+         return True
+-    
++
+     def get_h2h_stats(self, team_a_id: int, team_b_id: int) -> Optional[Dict]:
+         """Получава H2H статистика между два отбора"""
+         query = """
+@@ -507,12 +514,14 @@ class DatabaseManager:
+ # Глобална инстанция
+ db = None
+ 
++
+ def init_database():
+     """Инициализира глобалния database manager"""
+     global db
+     db = DatabaseManager()
+     return db
+ 
++
+ def get_database() -> DatabaseManager:
+     """Връща глобалния database manager"""
+     global db
+diff --git a/database.sql b/database.sql
+index 4943820..6980611 100644
+--- a/database.sql
++++ b/database.sql
+@@ -194,3 +194,10 @@ CREATE TABLE IF NOT EXISTS h2h_statistics (
+ CREATE INDEX idx_team_stats_last_5 ON team_statistics(team_id, match_date DESC);
+ CREATE INDEX idx_predictions_accuracy ON predictions(was_correct, confidence);
+ CREATE INDEX idx_matches_league_date ON matches(league, match_date DESC);
++
++-- Дневен кеш на генерираните прогнози (ползва се от app.py)
++CREATE TABLE IF NOT EXISTS predictions_cache (
++    date DATE PRIMARY KEY,
++    predictions LONGTEXT NOT NULL,
++    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
++) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+diff --git a/ANALYSIS_SUMMARY.md b/docs/ANALYSIS_SUMMARY.md
+similarity index 100%
+rename from ANALYSIS_SUMMARY.md
+rename to docs/ANALYSIS_SUMMARY.md
+diff --git a/CODE_QUALITY_IMPROVEMENTS.md b/docs/CODE_QUALITY_IMPROVEMENTS.md
+similarity index 100%
+rename from CODE_QUALITY_IMPROVEMENTS.md
+rename to docs/CODE_QUALITY_IMPROVEMENTS.md
+diff --git a/CREATED_FILES_LIST.md b/docs/CREATED_FILES_LIST.md
+similarity index 100%
+rename from CREATED_FILES_LIST.md
+rename to docs/CREATED_FILES_LIST.md
+diff --git a/DATABASE_SETUP.md b/docs/DATABASE_SETUP.md
+similarity index 100%
+rename from DATABASE_SETUP.md
+rename to docs/DATABASE_SETUP.md
+diff --git a/DEPLOYMENT_IMPROVEMENTS.md b/docs/DEPLOYMENT_IMPROVEMENTS.md
+similarity index 100%
+rename from DEPLOYMENT_IMPROVEMENTS.md
+rename to docs/DEPLOYMENT_IMPROVEMENTS.md
+diff --git a/DEPLOYMENT_READY.md b/docs/DEPLOYMENT_READY.md
+similarity index 100%
+rename from DEPLOYMENT_READY.md
+rename to docs/DEPLOYMENT_READY.md
+diff --git a/DOCUMENTATION_INDEX.md b/docs/DOCUMENTATION_INDEX.md
+similarity index 100%
+rename from DOCUMENTATION_INDEX.md
+rename to docs/DOCUMENTATION_INDEX.md
+diff --git a/EXAMPLES_YELLOW_CARDS_CORNERS.md b/docs/EXAMPLES_YELLOW_CARDS_CORNERS.md
+similarity index 100%
+rename from EXAMPLES_YELLOW_CARDS_CORNERS.md
+rename to docs/EXAMPLES_YELLOW_CARDS_CORNERS.md
+diff --git a/FAQ.md b/docs/FAQ.md
+similarity index 100%
+rename from FAQ.md
+rename to docs/FAQ.md
+diff --git a/IMPROVEMENTS.md b/docs/IMPROVEMENTS.md
+similarity index 100%
+rename from IMPROVEMENTS.md
+rename to docs/IMPROVEMENTS.md
+diff --git a/PERFORMANCE_IMPROVEMENTS.md b/docs/PERFORMANCE_IMPROVEMENTS.md
+similarity index 100%
+rename from PERFORMANCE_IMPROVEMENTS.md
+rename to docs/PERFORMANCE_IMPROVEMENTS.md
+diff --git a/PROJECT_REVIEW.md b/docs/PROJECT_REVIEW.md
+similarity index 100%
+rename from PROJECT_REVIEW.md
+rename to docs/PROJECT_REVIEW.md
+diff --git a/PROJECT_STATUS.txt b/docs/PROJECT_STATUS.txt
+similarity index 100%
+rename from PROJECT_STATUS.txt
+rename to docs/PROJECT_STATUS.txt
+diff --git a/QUICK_START_GUIDE.md b/docs/QUICK_START_GUIDE.md
+similarity index 100%
+rename from QUICK_START_GUIDE.md
+rename to docs/QUICK_START_GUIDE.md
+diff --git a/SECURITY_IMPROVEMENTS.md b/docs/SECURITY_IMPROVEMENTS.md
+similarity index 100%
+rename from SECURITY_IMPROVEMENTS.md
+rename to docs/SECURITY_IMPROVEMENTS.md
+diff --git a/STATISTICS_YELLOW_CARDS_CORNERS.md b/docs/STATISTICS_YELLOW_CARDS_CORNERS.md
+similarity index 100%
+rename from STATISTICS_YELLOW_CARDS_CORNERS.md
+rename to docs/STATISTICS_YELLOW_CARDS_CORNERS.md
+diff --git a/UI_UX_IMPROVEMENTS.md b/docs/UI_UX_IMPROVEMENTS.md
+similarity index 100%
+rename from UI_UX_IMPROVEMENTS.md
+rename to docs/UI_UX_IMPROVEMENTS.md
+diff --git a/predictor.py b/predictor.py
+index 04ed34b..5fc8ef3 100644
+--- a/predictor.py
++++ b/predictor.py
+@@ -31,6 +31,7 @@ from constants import (
+     DEFAULT_ELO_RATING,
+     ELO_K_FACTOR,
+     HIGH_CONFIDENCE_THRESHOLD,
++    MAX_ELO_CHANGE,
+     MAX_FIXTURES,
+     MAX_RETRIES,
+     MEDIUM_CONFIDENCE_THRESHOLD,
+@@ -55,6 +56,7 @@ class SmartPredictor:
+     INITIAL_ELO: int = DEFAULT_ELO_RATING
+     K_FACTOR: int = ELO_K_FACTOR
+     MAX_FIXTURES: int = MAX_FIXTURES  # Максимален брой мачове за анализ
++    STATS_FIXTURES_LIMIT: int = 3  # Мачове/отбор за детайлни статистики (пести API квота)
+     API_TIMEOUT: int = API_TIMEOUT
+     MAX_RETRIES: int = MAX_RETRIES
+     SEASON: str = CURRENT_SEASON  # Текущият сезон
+@@ -71,7 +73,7 @@ class SmartPredictor:
+         88,  # Eredivisie (Netherlands)
+         94,  # Primeira Liga (Portugal)
+         144,  # Jupiler Pro League (Belgium)
+-        848, # UEFA Europa Conference League (Europe)
++        848,  # UEFA Europa Conference League (Europe)
+     }
+ 
+     # Приоритетни лиги (ще се показват първи)
+@@ -86,7 +88,7 @@ class SmartPredictor:
+         88,  # Eredivisie (Netherlands) - ПРИОРИТЕТ
+         94,  # Primeira Liga (Portugal) - ПРИОРИТЕТ
+         144,  # Jupiler Pro League (Belgium) - ПРИОРИТЕТ
+-        848, # UEFA Europa Conference League (Europe) - ПРИОРИТЕТ
++        848,  # UEFA Europa Conference League (Europe) - ПРИОРИТЕТ
+     }
+ 
+     def __init__(self, api_key: str) -> None:
+@@ -108,14 +110,17 @@ class SmartPredictor:
+         self.api_key = api_key
+         self.base_url = "https://v3.football.api-sports.io"
+         self.headers = {"x-apisports-key": api_key, "User-Agent": "SmartFootballPredictor/1.0"}
+-        self.elo_ratings: Dict[int, float] = defaultdict(lambda: self.INITIAL_ELO)
++        self.elo_ratings: Dict[int, float] = defaultdict(lambda: float(self.INITIAL_ELO))
+         self.team_stats_cache: Dict[str, Dict[str, any]] = {}  # Кеш за статистики на отбори
+         self.recent_matches_cache: Dict[str, Tuple[Optional[float], Optional[float]]] = {}  # Кеш за последни мачове
++        self._last_fixtures_cache: Dict[int, List[Dict[str, any]]] = {}  # Per-run кеш: последни мачове по отбор
++        self._elo_processed_fixtures: set = set()  # Мачове, вече отчетени в ELO (без двойно броене)
++        self._cache_dirty: bool = False  # Има ли промени за запис в persistent кеша
+ 
+         # Persistent storage за кеширане
+         self.team_stats_file = "cache/team_stats_cache.json"
+         self.recent_matches_file = "cache/recent_matches_cache.json"
+-        
++
+         # Зареждане на persistent кеш
+         self._load_persistent_cache()
+ 
+@@ -136,7 +141,7 @@ class SmartPredictor:
+                 with open(self.team_stats_file, 'r', encoding='utf-8') as f:
+                     self.team_stats_cache = json.load(f)
+                 logger.info(f"📦 Заредени {len(self.team_stats_cache)} кеширани статистики на отбори")
+-            
++
+             # Зареждане на recent matches cache
+             if os.path.exists(self.recent_matches_file):
+                 with open(self.recent_matches_file, 'r', encoding='utf-8') as f:
+@@ -146,7 +151,7 @@ class SmartPredictor:
+                         k: tuple(v) if v is not None else None for k, v in data.items()
+                     }
+                 logger.info(f"📦 Заредени {len(self.recent_matches_cache)} кеширани данни за последни мачове")
+-                
++
+         except Exception as e:
+             logger.warning(f"⚠️  Грешка при зареждане на persistent кеш: {e}")
+ 
+@@ -155,20 +160,20 @@ class SmartPredictor:
+         try:
+             # Създаване на cache директория ако не съществува
+             os.makedirs("cache", exist_ok=True)
+-            
++
+             # Запис на team stats cache
+             with open(self.team_stats_file, 'w', encoding='utf-8') as f:
+                 json.dump(self.team_stats_cache, f, ensure_ascii=False, indent=2)
+-            
++
+             # Запис на recent matches cache (конвертиране на tuples към lists)
+             recent_data = {
+                 k: list(v) if v is not None else None for k, v in self.recent_matches_cache.items()
+             }
+             with open(self.recent_matches_file, 'w', encoding='utf-8') as f:
+                 json.dump(recent_data, f, ensure_ascii=False, indent=2)
+-                
++
+             logger.debug("💾 Persistent кеш записан успешно")
+-            
++
+         except Exception as e:
+             logger.error(f"❌ Грешка при запис на persistent кеш: {e}")
+ 
+@@ -185,11 +190,11 @@ class SmartPredictor:
+         """
+         logger.debug(f"🔍 Getting stats for team {team_id}, league {league_id}, season {self.SEASON}")
+         cache_key = f"{team_id}_{league_id}_{self.SEASON}"
+-        
++
+         if cache_key in self.team_stats_cache:
+             logger.debug(f"📦 Използвам кеширани статистики за отбор {team_id}")
+             return self.team_stats_cache[cache_key]
+-        
++
+         try:
+             stats_data = self._request(
+                 "teams/statistics",
+@@ -198,102 +203,181 @@ class SmartPredictor:
+         except Exception as e:
+             logger.error(f"❌ Error requesting stats for team {team_id}: {e}")
+             return None
+-        
++
+         if stats_data and stats_data.get("response"):
+             self.team_stats_cache[cache_key] = stats_data["response"]
+-            # Запис на persistent кеш
+-            self._save_persistent_cache()
++            self._cache_dirty = True  # Отложен запис - веднъж в края на анализа
+             logger.debug(f"✅ Got stats for team {team_id}: goals avg = {stats_data['response'].get('goals', {}).get('for', {}).get('average', {}).get('total')}")
+             return stats_data["response"]
+-        
++
+         logger.debug(f"❌ No stats for team {team_id}")
+         return None
+ 
++    def _get_last_fixtures(self, team_id: int, limit: int = 10) -> List[Dict[str, any]]:
++        """
++        Връща последните мачове на отбор (всички турнири) с per-run кеширане.
++
++        Една API заявка на отбор за целия анализ - резултатът се преизползва
++        за форма, ELO bootstrap и статистики (картони/корнери).
++        """
++        if team_id in self._last_fixtures_cache:
++            return self._last_fixtures_cache[team_id]
++
++        fixtures_data = self._request(
++            "fixtures", {"team": team_id, "last": limit, "timezone": "Europe/Sofia"}
++        )
++        fixtures = fixtures_data.get("response", []) if fixtures_data else []
++        self._last_fixtures_cache[team_id] = fixtures
++        return fixtures
++
++    @staticmethod
++    def _fixture_result_for(team_id: int, fixture: Dict[str, any]) -> Optional[str]:
++        """Връща 'W'/'D'/'L' за даден отбор в завършен мач или None."""
++        try:
++            if fixture["fixture"].get("status", {}).get("short") != "FT":
++                return None
++            home_id = fixture["teams"]["home"]["id"]
++            home_goals = fixture["goals"]["home"]
++            away_goals = fixture["goals"]["away"]
++            if home_goals is None or away_goals is None:
++                return None
++            if home_goals == away_goals:
++                return "D"
++            home_won = home_goals > away_goals
++            is_home = team_id == home_id
++            return "W" if home_won == is_home else "L"
++        except (KeyError, TypeError):
++            return None
++
+     def _get_team_form(self, team_id: int, league_id: int, limit: int = 5) -> str:
+         """
+-        Връща форма на отбора като string (W/D/L) от последните мачове
+-        
++        Връща форма на отбора като string (W/D/L) от последните мачове.
++
++        Предпочита мачове от същата лига; ако няма достатъчно (нов сезон,
++        квалификации), допълва с мачове от всички турнири.
++
+         Args:
+             team_id: ID на отбора
+             league_id: ID на лигата
+             limit: Брой мачове за анализ
+-            
++
+         Returns:
+-            String с форма (напр. "WWDLL")
++            String с форма, най-новият мач последен (напр. "WWDLL")
+         """
+         try:
+-            fixtures_data = self._request(
+-                "fixtures", {"team": team_id, "last": limit, "timezone": "Europe/Sofia"}
+-            )
+-            
+-            if not fixtures_data or not fixtures_data.get("response"):
++            fixtures = self._get_last_fixtures(team_id)
++            if not fixtures:
+                 return ""
+-            
+-            form_chars = []
+-            for fixture in fixtures_data["response"]:
+-                if fixture.get("teams") and fixture.get("fixture") and fixture.get("league"):
+-                    # Филтриране само мачове от същата лига (без приятелски срещи)
+-                    fixture_league_id = fixture["league"]["id"]
+-                    if fixture_league_id != league_id:
+-                        continue
+-                        
+-                    home_id = fixture["teams"]["home"]["id"]
+-                    away_id = fixture["teams"]["away"]["id"]
+-                    status = fixture["fixture"].get("status", {}).get("short")
+-                    
+-                    # Само завършени мачове
+-                    if status != "FT":
+-                        continue
+-                        
+-                    home_goals = fixture["goals"]["home"]
+-                    away_goals = fixture["goals"]["away"]
+-                    
+-                    if team_id == home_id:
+-                        # Отборът е домакин
+-                        if home_goals > away_goals:
+-                            form_chars.append("W")
+-                        elif home_goals == away_goals:
+-                            form_chars.append("D")
+-                        else:
+-                            form_chars.append("L")
+-                    else:
+-                        # Отборът е гост
+-                        if away_goals > home_goals:
+-                            form_chars.append("W")
+-                        elif away_goals == home_goals:
+-                            form_chars.append("D")
+-                        else:
+-                            form_chars.append("L")
+-            
+-            return "".join(form_chars[-limit:])  # Последните N мача
+-            
++
++            # API връща най-новите първи -> обръщаме хронологично
++            chronological = list(reversed(fixtures))
++
++            same_league = []
++            all_comps = []
++            for fixture in chronological:
++                result = self._fixture_result_for(team_id, fixture)
++                if result is None:
++                    continue
++                all_comps.append(result)
++                if fixture.get("league", {}).get("id") == league_id:
++                    same_league.append(result)
++
++            chosen = same_league if len(same_league) >= 3 else all_comps
++            return "".join(chosen[-limit:])
+         except Exception as e:
+             logger.error(f"❌ Грешка при вземане на форма за отбор {team_id}: {e}")
+             return ""
+ 
++    def _calculate_elo(
++        self, home_id: int, away_id: int, home_score: int, away_score: int
++    ) -> Tuple[float, float]:
++        """
++        Актуализира ELO рейтингите след изигран мач (класическа формула).
++
++        new_rating = rating + K * (actual - expected)
++        actual: 1.0 победа / 0.5 равен / 0.0 загуба
++
++        Args:
++            home_id: ID на домакина
++            away_id: ID на госта
++            home_score: Голове на домакина
++            away_score: Голове на госта
++
++        Returns:
++            Tuple (нов home ELO, нов away ELO)
++        """
++        home_elo = self.elo_ratings[home_id]
++        away_elo = self.elo_ratings[away_id]
++
++        expected_home = 1 / (1 + 10 ** ((away_elo - home_elo) / 400))
++        if home_score > away_score:
++            actual_home = 1.0
++        elif home_score < away_score:
++            actual_home = 0.0
++        else:
++            actual_home = 0.5
++
++        change = self.K_FACTOR * (actual_home - expected_home)
++        # Ограничаване на промяната за стабилност
++        change = max(-MAX_ELO_CHANGE, min(MAX_ELO_CHANGE, change))
++
++        self.elo_ratings[home_id] = home_elo + change
++        self.elo_ratings[away_id] = away_elo - change
++        return self.elo_ratings[home_id], self.elo_ratings[away_id]
++
++    def _bootstrap_elo(self, team_id: int) -> None:
++        """
++        Захранва ELO рейтингите от последните резултати на отбора.
++
++        Без това всеки отбор остава на началните 1500 и ELO компонентът
++        на прогнозата е безполезен. Всеки мач се отчита само веднъж
++        (следи се по fixture id), за да няма двойно броене.
++        """
++        fixtures = self._get_last_fixtures(team_id)
++        for fixture in reversed(fixtures):  # хронологичен ред
++            try:
++                fixture_id = fixture["fixture"]["id"]
++                if fixture_id in self._elo_processed_fixtures:
++                    continue
++                if fixture["fixture"].get("status", {}).get("short") != "FT":
++                    continue
++                home_goals = fixture["goals"]["home"]
++                away_goals = fixture["goals"]["away"]
++                if home_goals is None or away_goals is None:
++                    continue
++                self._calculate_elo(
++                    fixture["teams"]["home"]["id"],
++                    fixture["teams"]["away"]["id"],
++                    home_goals,
++                    away_goals,
++                )
++                self._elo_processed_fixtures.add(fixture_id)
++            except (KeyError, TypeError):
++                continue
++
+     def _prepare_team_stats(self, team_stats: Optional[Dict], form: str, team_id: int, league_id: int) -> Dict[str, any]:
+         """
+         Подготвя статистики за отбор за анализ
+-        
++
+         Args:
+             team_stats: Статистики от API или None
+             form: Форма като string
+             team_id: ID на отбора
+             league_id: ID на лигата
+-            
++
+         Returns:
+             Dict със статистики за анализ
+         """
+         logger.debug(f"🔧 Preparing stats for team {team_id}, league {league_id}, team_stats is None: {team_stats is None}")
+         # Взимане на средни стойности за картони и корнери
+         avg_cards, avg_corners = self._fetch_recent_cards_corners(team_id, league_id)
+-        
++
+         # Ако няма данни, използваме лигови средни
+         if avg_cards is None or avg_corners is None:
+             league_cards, league_corners, league_goals = self._get_league_averages(league_id)
+             avg_cards = avg_cards or league_cards
+             avg_corners = avg_corners or league_corners
+-        
++
+         # Средни голове
+         goals_avg = 1.5  # Default
+         if team_stats and team_stats.get("goals", {}).get("for", {}).get("average", {}).get("total"):
+@@ -303,7 +387,7 @@ class SmartPredictor:
+                 # Ако няма индивидуални данни, използваме лигови средни
+                 _, _, league_goals = self._get_league_averages(league_id)
+                 goals_avg = league_goals
+-        
++
+         return {
+             "form": form,
+             "goals_avg": goals_avg,
+@@ -390,28 +474,35 @@ class SmartPredictor:
+             logger.error(f"❌ Грешка при изчисляване на ELO вероятности: {e}")
+             return {"home_win": 33.3, "draw": 33.3, "away_win": 33.3}
+ 
+-    def _get_form_score(self, form: str) -> float:
++    @staticmethod
++    def _parse_form(form: str) -> int:
+         """
+-        Изчислява оценка на форма (W=3, D=1, L=0)
++        Сумира точките от форма (W=3, D=1, L=0, друго=0).
+ 
+         Примери:
+-            "WWDWL" -> 3+3+1+3+0 = 10 / 5 = 2.0
+-            "LLLLL" -> 0 / 5 = 0.0
++            "WWDLW" -> 3+3+1+0+3 = 10
++            "" -> 0
++        """
++        if not form:
++            return 0
++        points = {"W": 3, "D": 1, "L": 0}
++        return sum(points.get(char, 0) for char in form)
+ 
+-        Args:
+-            form: Строка с последни резултати (W/D/L)
++    def _get_form_score(self, form: str) -> float:
++        """
++        Изчислява средна оценка на форма (0-3) от последните до 5 мача.
+ 
+-        Returns:
+-            Средна оценка (0-3)
++        Примери:
++            "WWDWL" -> (3+3+1+3+0) / 5 = 2.0
++            "LLLLL" -> 0.0
++            ""      -> 1.5 (неутрално при липса на данни)
+         """
+         if not form:
+             return 1.5
+ 
+         try:
+-            points = {"W": 3, "D": 1, "L": 0}
+-            total = sum(points.get(char, 0) for char in form[:5])
+-            result = total / min(len(form), 5)
+-            return result
++            recent = form[-5:]
++            return self._parse_form(recent) / len(recent)
+         except Exception as e:
+             logger.error(f"❌ Грешка при изчисляване на форма: {e}")
+             return 1.5
+@@ -566,27 +657,30 @@ class SmartPredictor:
+         Връща (avg_cards, avg_corners) или (None, None) при липса на данни.
+         """
+         cache_key = f"{team_id}_{league_id}_{limit}"
+-        
++
+         if cache_key in self.recent_matches_cache:
+             logger.debug(f"📦 Използвам кеширани данни за последни мачове на отбор {team_id}")
+             return self.recent_matches_cache[cache_key]
+-        
++
+         try:
+-            fixtures_data = self._request(
+-                "fixtures", {"team": team_id, "last": limit, "timezone": "Europe/Sofia"}
+-            )
+-            if not fixtures_data or not fixtures_data.get("response"):
++            fixtures = self._get_last_fixtures(team_id)
++            if not fixtures:
+                 self.recent_matches_cache[cache_key] = (None, None)
+                 return None, None
+ 
+             fixture_ids = [
+                 item["fixture"]["id"]
+-                for item in fixtures_data["response"]
++                for item in fixtures
+                 if item.get("fixture") and item["fixture"].get("id") and item.get("league") and item["league"]["id"] == league_id
+             ]
+             if not fixture_ids:
++                self.recent_matches_cache[cache_key] = (None, None)
+                 return None, None
+ 
++            # Пестене на API квота: fixtures/statistics е скъпа заявка (1 на мач),
++            # затова гледаме максимум STATS_FIXTURES_LIMIT мача на отбор
++            fixture_ids = fixture_ids[: self.STATS_FIXTURES_LIMIT]
++
+             cards_values: List[float] = []
+             corners_values: List[float] = []
+ 
+@@ -640,14 +734,12 @@ class SmartPredictor:
+                 f"карти={avg_cards}, корнери={avg_corners}"
+             )
+             self.recent_matches_cache[cache_key] = (avg_cards, avg_corners)
+-            # Запис на persistent кеш
+-            self._save_persistent_cache()
++            self._cache_dirty = True  # Отложен запис - веднъж в края на анализа
+             return avg_cards, avg_corners
+         except Exception as e:
+             logger.error(f"❌ Грешка при fallback за последни мачове: {e}")
+             self.recent_matches_cache[cache_key] = (None, None)
+-            # Запис на persistent кеш
+-            self._save_persistent_cache()
++            self._cache_dirty = True
+             return None, None
+ 
+     def _get_league_averages(self, league_id: int, season: int = 2024) -> Tuple[float, float, float]:
+@@ -740,8 +832,14 @@ class SmartPredictor:
+             # Окончателна прогноза (комбинация ELO + форма)
+             form_factor = (home_form_score - away_form_score) / 6 * 10  # -10 до +10
+ 
+-            final_home = min(95, max(5, elo_probs["home_win"] + form_factor))
+-            final_away = min(95, max(5, elo_probs["away_win"] - form_factor))
++            raw_home = max(1.0, elo_probs["home_win"] + form_factor)
++            raw_away = max(1.0, elo_probs["away_win"] - form_factor)
++            raw_draw = max(5.0, elo_probs["draw"])  # реалистичен под за равен
++
++            # Нормализация към точно 100% (изрязването иначе изкривява сумата)
++            total = raw_home + raw_away + raw_draw
++            final_home = raw_home / total * 100
++            final_away = raw_away / total * 100
+             final_draw = 100 - final_home - final_away
+ 
+             # Препоръка
+@@ -756,9 +854,15 @@ class SmartPredictor:
+             else:
+                 confidence_level = "Ниска"
+ 
++            kickoff_dt = datetime.fromtimestamp(fixture["fixture"]["timestamp"])
++
+             return {
+                 "id": fixture["fixture"]["id"],
+-                "time": datetime.fromtimestamp(fixture["fixture"]["timestamp"]).strftime("%H:%M"),
++                "match_id": fixture["fixture"]["id"],
++                "home_team_id": home_id,
++                "away_team_id": away_id,
++                "kickoff": kickoff_dt.isoformat(),
++                "time": kickoff_dt.strftime("%H:%M"),
+                 "league": fixture["league"]["name"],
+                 "country": fixture["league"]["country"],
+                 "home_team": home_team,
+@@ -834,7 +938,6 @@ class SmartPredictor:
+ 
+         logger.info(f"📋 Намерени {len(all_fixtures)} мача, филтрирани до {len(fixtures)} от топ лиги")
+ 
+-        # ЗА ТЕСТВАНЕ: Върни фиктивни прогнози вместо да анализираш истински мачове
+         if not fixtures:
+             logger.warning("⚠️  Няма мачове от топ европейски лиги днес")
+             return []
+@@ -842,22 +945,26 @@ class SmartPredictor:
+         predictions = []
+         logger.info(f"🔍 Започвам анализ на {len(fixtures)} мача")
+         for i, fixture in enumerate(fixtures):
+-            logger.info(f"⚽ Анализирам мач {i+1}/{len(fixtures)}: {fixture['league']['name']} - {fixture['teams']['home']['name']} vs {fixture['teams']['away']['name']}")
++            logger.info(f"⚽ Анализирам мач {i +1}/{len(fixtures)}: {fixture['league']['name']} - {fixture['teams']['home']['name']} vs {fixture['teams']['away']['name']}")
+             try:
+                 league_id = fixture["league"]["id"]
+                 home_id = fixture["teams"]["home"]["id"]
+                 away_id = fixture["teams"]["away"]["id"]
+ 
++                # Захранване на ELO от последните резултати (иначе всички са на 1500)
++                self._bootstrap_elo(home_id)
++                self._bootstrap_elo(away_id)
++
+                 # Вземане на индивидуални статистики за отборите
+                 home_team_stats = self._get_team_statistics(home_id, league_id)
+                 away_team_stats = self._get_team_statistics(away_id, league_id)
+-                
++
+                 # Вземане на форма от fixtures
+                 home_form = self._get_team_form(home_id, league_id)
+                 away_form = self._get_team_form(away_id, league_id)
+-                
++
+                 logger.info(f"📊 Forms: {fixture['teams']['home']['name']}={home_form}, {fixture['teams']['away']['name']}={away_form}")
+-                
++
+                 # Подготовка на статистики за анализ
+                 home_stats = self._prepare_team_stats(home_team_stats, home_form, home_id, league_id)
+                 away_stats = self._prepare_team_stats(away_team_stats, away_form, away_id, league_id)
+@@ -881,6 +988,14 @@ class SmartPredictor:
+             key=lambda x: (not x["is_priority_league"], not x["is_top_league"], x["time"])
+         )
+ 
++        # Единичен запис на persistent кеша (вместо след всяка заявка)
++        if self._cache_dirty:
++            self._save_persistent_cache()
++            self._cache_dirty = False
++
++        # Per-run кешът е валиден само за текущия анализ
++        self._last_fixtures_cache.clear()
++
+         logger.info(f"🎯 Завършени {len(predictions)} прогнози")
+         return predictions
+ 
+diff --git a/templates/script.js b/templates/script.js
+deleted file mode 100644
+index 9ff4eaf..0000000
+--- a/templates/script.js
++++ /dev/null
+@@ -1,346 +0,0 @@
+-/**
+- * Smart Football Predictor - JavaScript
+- * Управление на филтри, кеш, темен режим и експортиране
+- */
+-
+-// Глобално състояние
+-let allPredictions = [];
+-const CACHE_EXPIRY = 60 * 60 * 1000; // 1 час
+-const STORAGE_KEY = 'football_predictor_';
+-
+-// ==================== Управление на тема ====================
+-
+-function initTheme() {
+-    const savedTheme = localStorage.getItem(STORAGE_KEY + 'theme') || 'light';
+-    if (savedTheme === 'dark') {
+-        document.body.classList.add('dark-mode');
+-        updateThemeToggle();
+-    }
+-}
+-
+-function toggleTheme() {
+-    document.body.classList.toggle('dark-mode');
+-    const theme = document.body.classList.contains('dark-mode') ? 'dark' : 'light';
+-    localStorage.setItem(STORAGE_KEY + 'theme', theme);
+-    updateThemeToggle();
+-}
+-
+-function updateThemeToggle() {
+-    const btn = document.getElementById('themeToggle');
+-    const isDark = document.body.classList.contains('dark-mode');
+-    btn.textContent = isDark ? '☀️ Светъл' : '🌙 Тъмен';
+-}
+-
+-// ==================== Управление на филтрите ====================
+-
+-function saveFilters() {
+-    const filters = {
+-        confidence: document.getElementById('confidenceFilter').value,
+-        prediction: document.getElementById('predictionFilter').value,
+-        goals: document.getElementById('goalsFilter').value
+-    };
+-    localStorage.setItem(STORAGE_KEY + 'filters', JSON.stringify(filters));
+-}
+-
+-function loadFilters() {
+-    const saved = localStorage.getItem(STORAGE_KEY + 'filters');
+-    if (saved) {
+-        const filters = JSON.parse(saved);
+-        document.getElementById('confidenceFilter').value = filters.confidence || 'all';
+-        document.getElementById('predictionFilter').value = filters.prediction || 'all';
+-        document.getElementById('goalsFilter').value = filters.goals || 'all';
+-    }
+-}
+-
+-// ==================== Управление на кеша ====================
+-
+-function getCachedPredictions() {
+-    const cached = localStorage.getItem(STORAGE_KEY + 'predictions');
+-    if (!cached) return null;
+-    
+-    const data = JSON.parse(cached);
+-    const now = Date.now();
+-    
+-    if (now - data.timestamp > CACHE_EXPIRY) {
+-        localStorage.removeItem(STORAGE_KEY + 'predictions');
+-        return null;
+-    }
+-    
+-    return data.predictions;
+-}
+-
+-function setCachedPredictions(predictions) {
+-    const data = {
+-        predictions: predictions,
+-        timestamp: Date.now()
+-    };
+-    localStorage.setItem(STORAGE_KEY + 'predictions', JSON.stringify(data));
+-}
+-
+-// ==================== Зареждане на прогнози ====================
+-
+-async function loadPredictions() {
+-    try {
+-        // Зареждане на прогнози
+-        document.getElementById('loading').style.display = 'block';
+-        document.getElementById('error').style.display = 'none';
+-        
+-        const response = await fetch('/api/predictions');
+-        if (!response.ok) {
+-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+-        }
+-        const data = await response.json();
+-        
+-        if (!data.success) {
+-            throw new Error(data.error || 'Грешка при зареждане');
+-        }
+-        
+-        allPredictions = data.predictions;
+-        setCachedPredictions(allPredictions);
+-        updateStats();
+-        displayPredictions();
+-        
+-        document.getElementById('loading').style.display = 'none';
+-        
+-    } catch (error) {
+-        document.getElementById('loading').style.display = 'none';
+-        document.getElementById('error').style.display = 'block';
+-        document.getElementById('error').textContent = '❌ ' + error.message;
+-        console.error('Error:', error);
+-    }
+-}
+-
+-// ==================== Статистики ====================
+-
+-function updateStats() {
+-    const total = allPredictions.length;
+-    const highConf = allPredictions.filter(p => p.prediction && p.prediction.confidence >= 60).length;
+-    const validPredictions = allPredictions.filter(p => p.prediction);
+-    const avgConf = validPredictions.length > 0 ? (validPredictions.reduce((sum, p) => sum + p.prediction.confidence, 0) / validPredictions.length) : 0;
+-    
+-    document.getElementById('totalMatches').textContent = total;
+-    document.getElementById('highConfidence').textContent = highConf;
+-    document.getElementById('avgConfidence').textContent = avgConf.toFixed(1) + '%';
+-}
+-
+-// ==================== Показване на прогнози ====================
+-
+-function displayPredictions() {
+-    const container = document.getElementById('predictions');
+-    const confidenceFilter = document.getElementById('confidenceFilter').value;
+-    const predictionFilter = document.getElementById('predictionFilter').value;
+-    const goalsFilter = document.getElementById('goalsFilter').value;
+-    
+-    let filtered = allPredictions.filter(p => {
+-        // Филтър увереност
+-        if (confidenceFilter === 'high' && (!p.prediction || p.prediction.confidence < 60)) return false;
+-        if (confidenceFilter === 'medium' && (!p.prediction || p.prediction.confidence < 45 || p.prediction.confidence >= 60)) return false;
+-        if (confidenceFilter === 'low' && (!p.prediction || p.prediction.confidence >= 45)) return false;
+-        
+-        // Филтър прогноза
+-        if (predictionFilter !== 'all' && (!p.prediction || p.prediction.bet !== predictionFilter)) return false;
+-        
+-        // Филтър голове
+-        if (goalsFilter === 'high' && p.over_25 < 60) return false;
+-        if (goalsFilter === 'low' && p.over_25 >= 60) return false;
+-        
+-        return true;
+-    });
+-    
+-    if (filtered.length === 0) {
+-        container.innerHTML = '<div class="loading">Няма мачове с избраните филтри</div>';
+-        return;
+-    }
+-    
+-    container.innerHTML = filtered.map(match => `
+-        <div class="match-card">
+-            <div class="match-header">
+-                <div>
+-                    <div class="match-time">🕐 ${match.time || 'N/A'}</div>
+-                    <div class="match-league">${match.league || 'N/A'}</div>
+-                </div>
+-            </div>
+-            
+-            <div class="teams">
+-                <div class="team-row">
+-                    <span class="team-name">🏠 ${match.home_team || 'Unknown'}</span>
+-                    <div class="form-badges">
+-                        ${(match.home_form || '').split('').slice(0, 5).map(r => 
+-                            `<span class="form-badge ${r}">${r}</span>`
+-                        ).join('')}
+-                    </div>
+-                    <span class="team-elo">⭐ ${match.home_elo || 'N/A'}</span>
+-                </div>
+-                
+-                <div class="team-row">
+-                    <span class="team-name">✈️ ${match.away_team || 'Unknown'}</span>
+-                    <div class="form-badges">
+-                        ${(match.away_form || '').split('').slice(0, 5).map(r => 
+-                            `<span class="form-badge ${r}">${r}</span>`
+-                        ).join('')}
+-                    </div>
+-                    <span class="team-elo">⭐ ${match.away_elo || 'N/A'}</span>
+-                </div>
+-            </div>
+-            
+-            <div class="probabilities">
+-                <div class="prob-item ${match.prediction && match.prediction.bet === '1' ? 'highlight' : ''}">
+-                    <div class="prob-label">Домакин</div>
+-                    <div class="prob-value">${match.probabilities ? match.probabilities['1'] || 0 : 0}%</div>
+-                </div>
+-                <div class="prob-item ${match.prediction && match.prediction.bet === 'X' ? 'highlight' : ''}">
+-                    <div class="prob-label">Равен</div>
+-                    <div class="prob-value">${match.probabilities ? match.probabilities['X'] || 0 : 0}%</div>
+-                </div>
+-                <div class="prob-item ${match.prediction && match.prediction.bet === '2' ? 'highlight' : ''}">
+-                    <div class="prob-label">Гост</div>
+-                    <div class="prob-value">${match.probabilities ? match.probabilities['2'] || 0 : 0}%</div>
+-                </div>
+-            </div>
+-            
+-            <div class="prediction-box">
+-                <div class="prediction-label">🎯 Препоръка</div>
+-                <div class="prediction-value">${match.prediction ? getBetLabel(match.prediction.bet) : 'Няма'}</div>
+-                <span class="confidence-badge">
+-                    ${match.prediction ? match.prediction.confidence + '%' : '0%'} увереност
+-                </span>
+-            </div>
+-            
+-            <div class="details">
+-                <div class="detail-row">
+-                    <span>⚽ Очаквани голове:</span>
+-                    <strong>${match.expected_goals || 'N/A'}</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>📊 Over 2.5:</span>
+-                    <strong>${match.over_25 || 'N/A'}%</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>� Очаквани картони:</span>
+-                    <strong>${match.expected_yellow_cards || 'N/A'}</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>🚩 Очаквани корнери:</span>
+-                    <strong>${match.expected_corners || 'N/A'}</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>📈 ${match.home_team}:</span>
+-                    <strong>${match.details ? match.details.home_goals_avg || 'N/A' : 'N/A'} гола/мач</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>📈 ${match.away_team}:</span>
+-                    <strong>${match.details ? match.details.away_goals_avg || 'N/A' : 'N/A'} гола/мач</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>🟨 ${match.home_team} (картони):</span>
+-                    <strong>${match.details ? match.details.home_yellow_cards_avg || 'N/A' : 'N/A'}/мач</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>🟨 ${match.away_team} (картони):</span>
+-                    <strong>${match.details ? match.details.away_yellow_cards_avg || 'N/A' : 'N/A'}/мач</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>🚩 ${match.home_team} (корнери):</span>
+-                    <strong>${match.details ? match.details.home_corners_avg || 'N/A' : 'N/A'}/мач</strong>
+-                </div>
+-                <div class="detail-row">
+-                    <span>🚩 ${match.away_team} (корнери):</span>
+-                    <strong>${match.details ? match.details.away_corners_avg || 'N/A' : 'N/A'}/мач</strong>
+-                </div>
+-            </div>
+-        </div>
+-    `).join('');
+-}
+-
+-function getBetLabel(bet) {
+-    const labels = {
+-        '1': '1 (Домакин)',
+-        'X': 'X (Равен)',
+-        '2': '2 (Гост)'
+-    };
+-    return labels[bet] || bet;
+-}
+-
+-// ==================== Експортиране ====================
+-
+-async function exportToCSV() {
+-    try {
+-        const response = await fetch('/api/export/csv');
+-        if (!response.ok) throw new Error('Грешка при експортиране');
+-        
+-        const blob = await response.blob();
+-        const url = window.URL.createObjectURL(blob);
+-        const a = document.createElement('a');
+-        a.href = url;
+-        a.download = `predictions_${new Date().toISOString().split('T')[0]}.csv`;
+-        document.body.appendChild(a);
+-        a.click();
+-        window.URL.revokeObjectURL(url);
+-        document.body.removeChild(a);
+-        
+-        showMessage('✅ Прогнозите са експортирани успешно', 'success');
+-    } catch (error) {
+-        showMessage('❌ Грешка при експортиране: ' + error.message, 'error');
+-    }
+-}
+-
+-// ==================== Допълнителни функции ====================
+-
+-function refreshPredictions() {
+-    localStorage.removeItem(STORAGE_KEY + 'predictions');
+-    loadPredictions();
+-}
+-
+-function showCacheInfo() {
+-    const cached = localStorage.getItem(STORAGE_KEY + 'predictions');
+-    if (cached) {
+-        const data = JSON.parse(cached);
+-        const age = Math.round((Date.now() - data.timestamp) / 1000 / 60);
+-        console.log(`Кеш възраст: ${age} минути`);
+-    }
+-}
+-
+-function showMessage(text, type = 'info') {
+-    const msg = document.createElement('div');
+-    msg.className = type === 'error' ? 'error' : type === 'success' ? 'success-message' : 'loading';
+-    msg.textContent = text;
+-    msg.style.position = 'fixed';
+-    msg.style.top = '20px';
+-    msg.style.right = '20px';
+-    msg.style.zIndex = '9999';
+-    msg.style.minWidth = '300px';
+-    document.body.appendChild(msg);
+-    
+-    setTimeout(() => msg.remove(), 3000);
+-}
+-
+-// ==================== Инициализация ====================
+-
+-document.addEventListener('DOMContentLoaded', function() {
+-    // Инициализация на тема
+-    initTheme();
+-    
+-    // Зареждане на филтри
+-    loadFilters();
+-    
+-    // Event listeners
+-    document.getElementById('themeToggle').addEventListener('click', toggleTheme);
+-    document.getElementById('confidenceFilter').addEventListener('change', () => {
+-        saveFilters();
+-        displayPredictions();
+-    });
+-    document.getElementById('predictionFilter').addEventListener('change', () => {
+-        saveFilters();
+-        displayPredictions();
+-    });
+-    document.getElementById('goalsFilter').addEventListener('change', () => {
+-        saveFilters();
+-        displayPredictions();
+-    });
+-    
+-    document.getElementById('refreshBtn').addEventListener('click', refreshPredictions);
+-    document.getElementById('exportBtn').addEventListener('click', exportToCSV);
+-    
+-    // Зареждане на прогнози
+-    loadPredictions();
+-});
+diff --git a/templates/styles.css b/templates/styles.css
+deleted file mode 100644
+index c307353..0000000
+--- a/templates/styles.css
++++ /dev/null
+@@ -1,512 +0,0 @@
+-/* Основни стилове */
+-:root {
+-    --primary-color: #7b8fb3;
+-    --secondary-color: #c9a2b2;
+-    --success-color: #7aa892;
+-    --success-light: #99c5af;
+-    --danger-color: #c99797;
+-    --warning-color: #d0b38c;
+-    --dark-bg: #2f3448;
+-    --dark-card: #3c4259;
+-    --light-text: #ffffff;
+-    --border-color: #8a93af;
+-}
+-
+-* {
+-    margin: 0;
+-    padding: 0;
+-    box-sizing: border-box;
+-}
+-
+-html {
+-    scroll-behavior: smooth;
+-}
+-
+-body {
+-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+-    background: linear-gradient(135deg, var(--primary-color) 0%, var(--secondary-color) 100%);
+-    min-height: 100vh;
+-    padding: 20px;
+-    transition: background 0.3s ease;
+-}
+-
+-body.dark-mode {
+-    background: linear-gradient(135deg, #2f3448 0%, #434b66 100%);
+-}
+-
+-/* Контейнер */
+-.container {
+-    max-width: 1400px;
+-    margin: 0 auto;
+-}
+-
+-/* Хедър */
+-header {
+-    text-align: center;
+-    color: white;
+-    padding: 30px 0;
+-    display: flex;
+-    justify-content: space-between;
+-    align-items: center;
+-    flex-wrap: wrap;
+-}
+-
+-header h1 {
+-    font-size: 3em;
+-    margin-bottom: 10px;
+-    text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+-    flex: 1;
+-}
+-
+-.theme-toggle {
+-    background: rgba(255,255,255,0.2);
+-    border: 2px solid rgba(255,255,255,0.3);
+-    color: white;
+-    padding: 10px 20px;
+-    border-radius: 25px;
+-    cursor: pointer;
+-    font-size: 1.2em;
+-    transition: all 0.3s ease;
+-}
+-
+-.theme-toggle:hover {
+-    background: rgba(255,255,255,0.3);
+-    transform: scale(1.05);
+-}
+-
+-.subtitle {
+-    font-size: 1.2em;
+-    opacity: 0.9;
+-    width: 100%;
+-}
+-
+-/* Статистики */
+-.stats-bar {
+-    display: flex;
+-    justify-content: center;
+-    gap: 30px;
+-    margin: 30px 0;
+-    flex-wrap: wrap;
+-}
+-
+-.stat-card {
+-    background: rgba(255,255,255,0.95);
+-    padding: 20px 40px;
+-    border-radius: 15px;
+-    box-shadow: 0 8px 32px rgba(0,0,0,0.1);
+-    transition: transform 0.3s ease, box-shadow 0.3s ease;
+-}
+-
+-.stat-card:hover {
+-    transform: translateY(-5px);
+-    box-shadow: 0 12px 48px rgba(0,0,0,0.15);
+-}
+-
+-body.dark-mode .stat-card {
+-    background: var(--dark-card);
+-    color: var(--light-text);
+-}
+-
+-.stat-number {
+-    font-size: 2.5em;
+-    font-weight: bold;
+-    color: var(--primary-color);
+-}
+-
+-.stat-label {
+-    color: #374151;
+-    margin-top: 5px;
+-}
+-
+-body.dark-mode .stat-label {
+-    color: #9ca3af;
+-}
+-
+-/* Филтри */
+-.filters {
+-    background: white;
+-    padding: 20px;
+-    border-radius: 15px;
+-    margin-bottom: 30px;
+-    display: flex;
+-    gap: 15px;
+-    flex-wrap: wrap;
+-    align-items: center;
+-    box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+-}
+-
+-body.dark-mode .filters {
+-    background: var(--dark-card);
+-    color: var(--light-text);
+-}
+-
+-.filter-item {
+-    display: flex;
+-    align-items: center;
+-    gap: 10px;
+-}
+-
+-.filter-item label {
+-    font-weight: 600;
+-    color: #1f2937;
+-}
+-
+-body.dark-mode .filter-item label {
+-    color: var(--light-text);
+-}
+-
+-.filter-item select,
+-.action-button {
+-    padding: 10px 15px;
+-    border: 2px solid var(--border-color);
+-    border-radius: 8px;
+-    font-size: 1em;
+-    background: white;
+-    color: #1f2937;
+-    cursor: pointer;
+-    transition: all 0.3s ease;
+-}
+-
+-.filter-item select:hover,
+-.action-button:hover {
+-    border-color: var(--primary-color);
+-    background: rgba(123, 143, 179, 0.15);
+-}
+-
+-body.dark-mode .filter-item select,
+-body.dark-mode .action-button {
+-    background: #404040;
+-    color: var(--light-text);
+-    border-color: #555;
+-}
+-
+-body.dark-mode .filter-item select:hover,
+-body.dark-mode .action-button:hover {
+-    border-color: var(--primary-color);
+-}
+-
+-.action-buttons {
+-    display: flex;
+-    gap: 10px;
+-    margin-left: auto;
+-}
+-
+-/* Мрежа с прогнози */
+-.predictions-grid {
+-    display: grid;
+-    grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+-    gap: 25px;
+-}
+-
+-/* Картица на мач */
+-.match-card {
+-    background: white;
+-    border-radius: 15px;
+-    padding: 25px;
+-    box-shadow: 0 8px 32px rgba(0,0,0,0.1);
+-    transition: transform 0.3s, box-shadow 0.3s;
+-}
+-
+-.match-card:hover {
+-    transform: translateY(-5px);
+-    box-shadow: 0 12px 48px rgba(0,0,0,0.15);
+-}
+-
+-body.dark-mode .match-card {
+-    background: var(--dark-card);
+-    color: var(--light-text);
+-}
+-
+-.match-header {
+-    display: flex;
+-    justify-content: space-between;
+-    align-items: center;
+-    margin-bottom: 20px;
+-    padding-bottom: 15px;
+-    border-bottom: 2px solid #f0f0f0;
+-}
+-
+-body.dark-mode .match-header {
+-    border-bottom-color: #444;
+-}
+-
+-.match-time {
+-    font-size: 1.3em;
+-    font-weight: bold;
+-    color: var(--primary-color);
+-}
+-
+-.match-league {
+-    font-size: 0.9em;
+-    color: #6b7280;
+-}
+-
+-body.dark-mode .match-league {
+-    color: #9ca3af;
+-}
+-
+-/* Отбори */
+-.teams {
+-    margin: 20px 0;
+-}
+-
+-.team-row {
+-    display: flex;
+-    justify-content: space-between;
+-    align-items: center;
+-    margin: 15px 0;
+-}
+-
+-.team-name {
+-    font-size: 1.2em;
+-    font-weight: 600;
+-    flex: 1;
+-}
+-
+-.team-elo {
+-    background: #f5f5f5;
+-    padding: 5px 12px;
+-    border-radius: 20px;
+-    font-weight: bold;
+-    color: var(--primary-color);
+-    margin-left: 10px;
+-}
+-
+-body.dark-mode .team-elo {
+-    background: #404040;
+-    color: #b7c8e3;
+-}
+-
+-.form-badges {
+-    display: flex;
+-    gap: 5px;
+-    margin-left: 10px;
+-}
+-
+-.form-badge {
+-    width: 25px;
+-    height: 25px;
+-    border-radius: 50%;
+-    display: flex;
+-    align-items: center;
+-    justify-content: center;
+-    font-weight: bold;
+-    font-size: 0.8em;
+-    color: white;
+-    font-family: monospace;
+-}
+-
+-.form-badge.W { background: #89b79a; }
+-.form-badge.D { background: #d5be95; }
+-.form-badge.L { background: #cf9ea0; }
+-
+-/* Вероятности */
+-.probabilities {
+-    display: grid;
+-    grid-template-columns: repeat(3, 1fr);
+-    gap: 10px;
+-    margin: 20px 0;
+-}
+-
+-.prob-item {
+-    text-align: center;
+-    padding: 15px;
+-    background: #f8f9fa;
+-    border-radius: 10px;
+-    transition: all 0.3s ease;
+-}
+-
+-body.dark-mode .prob-item {
+-    background: #3d3d3d;
+-}
+-
+-.prob-label {
+-    font-size: 0.9em;
+-    color: #374151;
+-    margin-bottom: 5px;
+-}
+-
+-body.dark-mode .prob-label {
+-    color: #9ca3af;
+-}
+-
+-.prob-value {
+-    font-size: 1.5em;
+-    font-weight: bold;
+-    color: #1f2937;
+-}
+-
+-body.dark-mode .prob-value {
+-    color: var(--light-text);
+-}
+-
+-.prob-item.highlight {
+-    background: linear-gradient(135deg, var(--primary-color) 0%, var(--secondary-color) 100%);
+-}
+-
+-.prob-item.highlight .prob-label,
+-.prob-item.highlight .prob-value {
+-    color: white;
+-}
+-
+-/* Препоръка */
+-.prediction-box {
+-    background: linear-gradient(135deg, var(--success-color) 0%, var(--success-light) 100%);
+-    color: white;
+-    padding: 20px;
+-    border-radius: 10px;
+-    margin-top: 15px;
+-    text-align: center;
+-}
+-
+-.prediction-label {
+-    font-size: 0.9em;
+-    opacity: 0.9;
+-    margin-bottom: 5px;
+-}
+-
+-.prediction-value {
+-    font-size: 1.8em;
+-    font-weight: bold;
+-}
+-
+-.confidence-badge {
+-    display: inline-block;
+-    padding: 5px 15px;
+-    border-radius: 20px;
+-    font-size: 0.9em;
+-    margin-top: 10px;
+-    background: rgba(255,255,255,0.3);
+-}
+-
+-/* Детайли */
+-.details {
+-    margin-top: 15px;
+-    padding-top: 15px;
+-    border-top: 2px solid #f0f0f0;
+-    font-size: 0.9em;
+-    color: #374151;
+-}
+-
+-body.dark-mode .details {
+-    border-top-color: #444;
+-    color: #9ca3af;
+-}
+-
+-.detail-row {
+-    display: flex;
+-    justify-content: space-between;
+-    margin: 8px 0;
+-}
+-
+-/* Лоадинг и грешки */
+-.loading {
+-    text-align: center;
+-    padding: 60px;
+-    color: white;
+-    font-size: 1.5em;
+-}
+-
+-.loading-spinner {
+-    display: inline-block;
+-    width: 40px;
+-    height: 40px;
+-    border: 4px solid rgba(255,255,255,0.3);
+-    border-radius: 50%;
+-    border-top-color: white;
+-    animation: spin 1s linear infinite;
+-}
+-
+-@keyframes spin {
+-    to { transform: rotate(360deg); }
+-}
+-
+-.error {
+-    background: #cf9ea0;
+-    color: white;
+-    padding: 20px;
+-    border-radius: 10px;
+-    text-align: center;
+-    margin: 20px 0;
+-}
+-
+-.success-message {
+-    background: #89b79a;
+-    color: white;
+-    padding: 20px;
+-    border-radius: 10px;
+-    text-align: center;
+-    margin: 20px 0;
+-}
+-
+-/* Отзивчив дизайн */
+-@media (max-width: 768px) {
+-    .predictions-grid {
+-        grid-template-columns: 1fr;
+-    }
+-    
+-    header h1 {
+-        font-size: 2em;
+-    }
+-    
+-    .stats-bar {
+-        flex-direction: column;
+-        gap: 15px;
+-    }
+-    
+-    header {
+-        flex-direction: column;
+-    }
+-    
+-    .action-buttons {
+-        margin-left: 0;
+-        margin-top: 10px;
+-        width: 100%;
+-    }
+-    
+-    .filters {
+-        flex-direction: column;
+-        align-items: stretch;
+-    }
+-    
+-    .filter-item {
+-        flex-direction: column;
+-        align-items: stretch;
+-    }
+-    
+-    .filter-item select,
+-    .action-button {
+-        width: 100%;
+-    }
+-}
+-
+-/* Скелет лоадер */
+-.skeleton {
+-    background: linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%);
+-    background-size: 200% 100%;
+-    animation: loading 1.5s infinite;
+-    border-radius: 8px;
+-}
+-
+-@keyframes loading {
+-    0% { background-position: 200% 0; }
+-    100% { background-position: -200% 0; }
+-}
+-
+-.skeleton-card {
+-    background: white;
+-    border-radius: 15px;
+-    padding: 25px;
+-    box-shadow: 0 8px 32px rgba(0,0,0,0.1);
+-}
+-
+-.skeleton-line {
+-    height: 20px;
+-    margin-bottom: 10px;
+-    border-radius: 4px;
+-    background: #f0f0f0;
+-}
+-
+-body.dark-mode .skeleton-line {
+-    background: #3d3d3d;
+-}
+diff --git a/tests/test_api.py b/tests/test_api.py
+index db7920f..28a1f6c 100644
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -1,154 +1,164 @@
+ """
+ 🧪 Integration Tests за Flask API endpoints
+ """
+-import pytest
+ import json
+-from app import app, init_database
+-from unittest.mock import patch, MagicMock
++import pytest
++from unittest.mock import MagicMock, patch
++
++import app as app_module
++from app import app
+ 
+ 
+ @pytest.fixture
+ def client():
+-    """Flask test client"""
++    """Flask test client с чист кеш преди всеки тест"""
+     app.config['TESTING'] = True
++    app_module._predictions_cache['data'] = None
++    app_module._predictions_cache['timestamp'] = None
+     with app.test_client() as client:
+         yield client
+ 
+ 
+ class TestAPIEndpoints:
+-    """Тестове за API endpoints"""
+-    
+     def test_home_page(self, client):
+-        """Тест: Главна страница зарежда правилно"""
+         response = client.get('/')
+         assert response.status_code == 200
+-    
+-    @patch('app.predictor')
+-    def test_get_predictions_success(self, mock_predictor, client):
+-        """Тест: GET /api/predictions успешно"""
+-        mock_predictor.get_today_predictions.return_value = [
+-            {
+-                'home_team': 'Team A',
+-                'away_team': 'Team B',
+-                'prediction': {'bet': '1', 'confidence': 65}
+-            }
+-        ]
+-        
+-        response = client.get('/api/predictions')
++
++    def test_get_predictions_without_api_key(self, client):
++        """Без API ключ endpoint-ът връща ясна грешка, не пада"""
++        with patch.object(app_module, 'API_KEY', None):
++            response = client.get('/api/predictions')
++        assert response.status_code == 400
++        data = json.loads(response.data)
++        assert data['success'] is False
++
++    def test_get_predictions_success(self, client):
++        mock_predictor = MagicMock()
++        mock_predictor.get_today_predictions.return_value = [{
++            'home_team': 'Team A',
++            'away_team': 'Team B',
++            'prediction': {'bet': '1', 'confidence': 65},
++        }]
++        with patch.object(app_module, 'API_KEY', 'test_key'), \
++             patch.object(app_module, 'predictor', mock_predictor), \
++             patch.object(app_module, 'db', None), \
++             patch.object(app_module, '_update_predictions_cache'):
++            response = client.get('/api/predictions')
++
+         assert response.status_code == 200
+-        
+         data = json.loads(response.data)
+         assert data['success'] is True
+-        assert len(data['predictions']) > 0
+-    
+-    @patch('app.predictor')
+-    def test_get_predictions_no_predictor(self, mock_predictor, client):
+-        """Тест: GET /api/predictions без predictor"""
+-        mock_predictor = None
+-        
+-        response = client.get('/api/predictions')
+-        # Очаква се грешка или празен списък
+-        assert response.status_code in [200, 500, 503]
+-    
+-    def test_get_stats(self, client):
+-        """Тест: GET /api/stats"""
+-        response = client.get('/api/stats')
++        assert len(data['predictions']) == 1
++
++    def test_get_predictions_no_predictor(self, client):
++        """С ключ, но без инициализиран predictor -> 500 с ясно съобщение"""
++        with patch.object(app_module, 'API_KEY', 'test_key'), \
++             patch.object(app_module, 'predictor', None), \
++             patch.object(app_module, 'db', None):
++            response = client.get('/api/predictions')
++        assert response.status_code == 500
++        assert json.loads(response.data)['success'] is False
++
++    def test_get_stats_without_predictor(self, client):
++        """Без predictor /api/stats връща 503, не гърми с AttributeError"""
++        with patch.object(app_module, 'predictor', None):
++            response = client.get('/api/stats')
++        assert response.status_code == 503
++
++    def test_get_stats_with_predictor(self, client):
++        mock_predictor = MagicMock()
++        mock_predictor.get_stats.return_value = {
++            'total_teams': 2, 'avg_elo': 1500.0,
++            'api_key_configured': True, 'system_status': 'operational',
++        }
++        with patch.object(app_module, 'predictor', mock_predictor):
++            response = client.get('/api/stats')
+         assert response.status_code == 200
+-        
+         data = json.loads(response.data)
+-        assert 'api_key_configured' in data
+-    
+-    @patch('app.db')
+-    def test_get_database_stats_connected(self, mock_db, client):
+-        """Тест: GET /api/database/stats с връзка"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_cursor = MagicMock()
+-        mock_cursor.fetchone.return_value = [10]
+-        mock_conn.cursor.return_value = mock_cursor
+-        mock_db.connection = mock_conn
+-        
+-        response = client.get('/api/database/stats')
+-        assert response.status_code == 200
+-    
+-    @patch('app.db')
+-    def test_get_database_stats_disconnected(self, mock_db, client):
+-        """Тест: GET /api/database/stats без връзка"""
+-        mock_db.connection = None
+-        
+-        response = client.get('/api/database/stats')
++        assert data['api_key_configured'] is True
++        assert 'cache_valid' in data
++
++    def test_get_database_stats_disconnected(self, client):
++        with patch.object(app_module, 'db', None):
++            response = client.get('/api/database/stats')
+         assert response.status_code == 503
+-    
+-    def test_export_csv(self, client):
+-        """Тест: GET /api/export/csv"""
+-        response = client.get('/api/export/csv')
+-        # Може да е 200 (успех), 400 (няма API ключ), или 500 (грешка)
+-        assert response.status_code in [200, 400, 500]
+-    
++
++    def test_export_csv_without_key(self, client):
++        with patch.object(app_module, 'API_KEY', None), \
++             patch.object(app_module, 'predictor', None), \
++             patch.object(app_module, 'db', None):
++            response = client.get('/api/export/csv')
++        assert response.status_code == 400
++
+     def test_high_confidence_predictions(self, client):
+-        """Тест: GET /api/high-confidence"""
+-        response = client.get('/api/high-confidence')
+-        assert response.status_code in [200, 500]
+-    
+-    def test_accuracy(self, client):
+-        """Тест: GET /api/accuracy"""
+-        response = client.get('/api/accuracy')
+-        assert response.status_code in [200, 503]
+-    
++        mock_predictor = MagicMock()
++        mock_predictor.get_today_predictions.return_value = [
++            {'prediction': {'bet': '1', 'confidence': 70}},
++            {'prediction': {'bet': 'X', 'confidence': 40}},
++        ]
++        with patch.object(app_module, 'API_KEY', 'test_key'), \
++             patch.object(app_module, 'predictor', mock_predictor), \
++             patch.object(app_module, 'db', None), \
++             patch.object(app_module, '_update_predictions_cache'):
++            response = client.get('/api/high-confidence')
++        assert response.status_code == 200
++        data = json.loads(response.data)
++        assert data['total'] == 1
++
++    def test_accuracy_without_db(self, client):
++        with patch.object(app_module, 'db', None):
++            response = client.get('/api/accuracy')
++        assert response.status_code == 503
++
+     def test_refresh_cache(self, client):
+-        """Тест: GET /api/refresh"""
+-        response = client.get('/api/refresh')
+-        assert response.status_code in [200, 500]
+-    
+-    def test_404_handler(self, client):
+-        """Тест: 404 грешка обработка"""
+-        response = client.get('/nonexistent-endpoint')
++        with patch.object(app_module, 'db', None):
++            response = client.get('/api/refresh')
++        assert response.status_code == 200
++        assert app_module._predictions_cache['data'] is None
++
++    def test_404_handler_json_for_api(self, client):
++        response = client.get('/api/nonexistent-endpoint')
++        assert response.status_code == 404
++        assert json.loads(response.data)['success'] is False
++
++    def test_404_handler_html(self, client):
++        response = client.get('/nonexistent-page')
+         assert response.status_code == 404
+ 
+ 
+ class TestFilters:
+-    """Тестове за филтриране"""
+-    
+     def test_high_confidence_filter(self):
+-        """Тест: Филтриране по висока увереност"""
+         from utils import get_high_confidence_predictions
+-        
++
+         predictions = [
+             {'prediction': {'confidence': 70}},
+             {'prediction': {'confidence': 50}},
+             {'prediction': {'confidence': 80}},
+         ]
+-        
+-        result = get_high_confidence_predictions(predictions)
+-        assert len(result) == 2
+-    
++        assert len(get_high_confidence_predictions(predictions)) == 2
++
+     def test_csv_export(self):
+-        """Тест: CSV експортиране"""
+         from utils import export_predictions_to_csv
+-        
+-        predictions = [
+-            {
+-                'time': '15:00',
+-                'league': 'Premier League',
+-                'home_team': 'Team A',
+-                'away_team': 'Team B',
+-                'home_elo': 1600,
+-                'away_elo': 1550,
+-                'probabilities': {'1': 55, 'X': 25, '2': 20},
+-                'prediction': {'bet': '1', 'confidence': 65},
+-                'over_25': 60,
+-                'expected_goals': 2.5,
+-                'expected_yellow_cards': 3.5,
+-                'expected_corners': 9.5,
+-                'home_form': 2.5,
+-                'away_form': 2.0
+-            }
+-        ]
+-        
++
++        predictions = [{
++            'time': '15:00',
++            'league': 'Premier League',
++            'home_team': 'Team A',
++            'away_team': 'Team B',
++            'home_elo': 1600,
++            'away_elo': 1550,
++            'probabilities': {'1': 55, 'X': 25, '2': 20},
++            'prediction': {'bet': '1', 'confidence': 65},
++            'over_25': 60,
++            'expected_goals': 2.5,
++            'expected_yellow_cards': 3.5,
++            'expected_corners': 9.5,
++            'home_form': 'WWDWL',
++            'away_form': 'LDWLL',
++        }]
++
+         csv_data = export_predictions_to_csv(predictions)
+-        assert csv_data is not None
+-        assert 'Team A' in csv_data
+-        assert 'Team B' in csv_data
++        assert 'Team A' in csv_data and 'Team B' in csv_data
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/tests/test_database.py b/tests/test_database.py
+index 5e535c2..ff598fc 100644
+--- a/tests/test_database.py
++++ b/tests/test_database.py
+@@ -1,97 +1,91 @@
+ """
+-🧪 Unit Tests за Database модул
++🧪 Unit Tests за Database модул (с mock-ната MySQL връзка)
+ """
+ import pytest
+-from unittest.mock import Mock, MagicMock, patch
+-from database import DatabaseManager
+ import mysql.connector
++from unittest.mock import MagicMock, patch
++
++from database import DatabaseManager
++
++
++def make_db(mock_connect):
++    """Създава DatabaseManager с mock-ната връзка"""
++    mock_conn = MagicMock()
++    mock_conn.is_connected.return_value = True
++    mock_connect.return_value = mock_conn
++    db = DatabaseManager()
++    return db, mock_conn
+ 
+ 
+ class TestDatabaseManager:
+-    """Тестове за DatabaseManager клас"""
+-    
+     @patch('database.mysql.connector.connect')
+     def test_successful_connection(self, mock_connect):
+-        """Тест: Успешна връзка към базата данни"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_connect.return_value = mock_conn
+-        
+-        db = DatabaseManager()
+-        
++        db, _ = make_db(mock_connect)
+         assert db.connection is not None
+         assert mock_connect.called
+-    
++
+     @patch('database.mysql.connector.connect')
+     def test_failed_connection(self, mock_connect):
+-        """Тест: Неуспешна връзка към базата данни"""
+         mock_connect.side_effect = mysql.connector.Error("Connection failed")
+-        
+         db = DatabaseManager()
+-        
+         assert db.connection is None
+-    
++
+     @patch('database.mysql.connector.connect')
+-    def test_insert_team(self, mock_connect):
+-        """Тест: Вмъкване на отбор"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_cursor = MagicMock()
+-        mock_conn.cursor.return_value = mock_cursor
+-        mock_connect.return_value = mock_conn
+-        
+-        db = DatabaseManager()
+-        result = db.insert_team(1, "Test Team", "Test Country", "logo.png", "test-venue")
+-        
+-        assert mock_cursor.execute.called
++    def test_add_team_returns_id(self, mock_connect):
++        db, mock_conn = make_db(mock_connect)
++        write_cursor = MagicMock()
++        read_cursor = MagicMock()
++        read_cursor.fetchall.return_value = [{'team_id': 7}]
++        mock_conn.cursor.side_effect = [write_cursor, read_cursor]
++
++        team_id = db.add_team(api_id=541, name="Real Madrid", league="La Liga")
++
++        assert team_id == 7
++        assert write_cursor.execute.called
+         assert mock_conn.commit.called
+-    
++
+     @patch('database.mysql.connector.connect')
+-    def test_get_team_by_id(self, mock_connect):
+-        """Тест: Получаване на отбор по ID"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_cursor = MagicMock()
+-        mock_cursor.fetchone.return_value = {
+-            'id': 1,
+-            'name': 'Test Team',
+-            'country': 'Test Country'
+-        }
+-        mock_conn.cursor.return_value = mock_cursor
+-        mock_connect.return_value = mock_conn
+-        
+-        db = DatabaseManager()
+-        team = db.get_team_by_id(1)
+-        
++    def test_get_team(self, mock_connect):
++        db, mock_conn = make_db(mock_connect)
++        cursor = MagicMock()
++        cursor.fetchall.return_value = [{'team_id': 1, 'name': 'Test Team'}]
++        mock_conn.cursor.return_value = cursor
++
++        team = db.get_team(1)
++
+         assert team is not None
+         assert team['name'] == 'Test Team'
+-    
++
+     @patch('database.mysql.connector.connect')
+-    def test_validate_form_length(self, mock_connect):
+-        """Тест: Валидация на дължина на форма"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_connect.return_value = mock_conn
+-        
+-        db = DatabaseManager()
+-        
+-        # Валидна форма
+-        assert db._validate_form("WWWWW") is True
+-        
+-        # Невалидна форма (твърде дълга)
+-        long_form = "W" * 100
+-        assert db._validate_form(long_form) is False
+-    
++    def test_execute_query_closes_cursor(self, mock_connect):
++        """Курсорът трябва да се затваря дори при грешка (нямаше finally)"""
++        db, mock_conn = make_db(mock_connect)
++        cursor = MagicMock()
++        cursor.execute.side_effect = mysql.connector.Error("bad query")
++        mock_conn.cursor.return_value = cursor
++
++        result = db._execute_query("SELECT 1")
++
++        assert result is None
++        assert cursor.close.called
++
++    @patch('database.mysql.connector.connect')
++    def test_insert_rollback_on_error(self, mock_connect):
++        db, mock_conn = make_db(mock_connect)
++        cursor = MagicMock()
++        cursor.execute.side_effect = mysql.connector.Error("constraint")
++        mock_conn.cursor.return_value = cursor
++
++        ok = db._insert_update_delete("INSERT INTO teams VALUES (1)")
++
++        assert ok is False
++        assert mock_conn.rollback.called
++        assert cursor.close.called
++
+     @patch('database.mysql.connector.connect')
+     def test_close_connection(self, mock_connect):
+-        """Тест: Затваряне на връзка"""
+-        mock_conn = MagicMock()
+-        mock_conn.is_connected.return_value = True
+-        mock_connect.return_value = mock_conn
+-        
+-        db = DatabaseManager()
++        db, mock_conn = make_db(mock_connect)
+         db.close()
+-        
+         assert mock_conn.close.called
+ 
+ 
+diff --git a/tests/test_predictor.py b/tests/test_predictor.py
+index 5e9180f..5a8a629 100644
+--- a/tests/test_predictor.py
++++ b/tests/test_predictor.py
+@@ -2,167 +2,212 @@
+ 🧪 Unit Tests за SmartPredictor
+ """
+ import pytest
+-from unittest.mock import Mock, patch, MagicMock
+-from predictor import SmartPredictor
+ import requests
++from unittest.mock import Mock, patch
++
++from predictor import SmartPredictor
++
++
++def make_predictor() -> SmartPredictor:
++    return SmartPredictor(api_key="valid_key_12345")
++
+ 
++def make_fixture(fixture_id=1001, home_id=1, away_id=2, league_id=39,
++                 home_goals=None, away_goals=None, status="NS"):
++    """Помощна функция: реалистична фикстура като от api-sports"""
++    return {
++        "fixture": {
++            "id": fixture_id,
++            "timestamp": 1754400000,
++            "status": {"short": status},
++        },
++        "league": {"id": league_id, "name": "Premier League", "country": "England"},
++        "teams": {
++            "home": {"id": home_id, "name": "Team A"},
++            "away": {"id": away_id, "name": "Team B"},
++        },
++        "goals": {"home": home_goals, "away": away_goals},
++    }
+ 
+-class TestSmartPredictor:
+-    """Тестове за SmartPredictor клас"""
+-    
++
++class TestInitialization:
+     def test_initialization_with_valid_api_key(self):
+-        """Тест: Инициализация с валиден API ключ"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
++        predictor = make_predictor()
+         assert predictor.api_key == "valid_key_12345"
+         assert predictor.INITIAL_ELO == 1500
+-    
++
+     def test_initialization_with_empty_api_key(self):
+-        """Тест: Инициализация с празен API ключ трябва да хвърли грешка"""
+         with pytest.raises(ValueError, match="API ключът трябва да е непразна строка"):
+             SmartPredictor(api_key="")
+-    
++
+     def test_initialization_with_short_api_key(self):
+-        """Тест: Инициализация с къс API ключ трябва да хвърли грешка"""
+         with pytest.raises(ValueError, match="API ключът има неправилната дължина"):
+             SmartPredictor(api_key="short")
+-    
++
+     def test_initialization_with_none_api_key(self):
+-        """Тест: Инициализация с None API ключ трябва да хвърли грешка"""
+         with pytest.raises(ValueError):
+             SmartPredictor(api_key=None)
+-    
++
++
++class TestElo:
+     def test_calculate_elo_home_win(self):
+-        """Тест: ELO калкулация при домакинска победа"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        predictor.elo_ratings[1] = 1500
+-        predictor.elo_ratings[2] = 1500
+-        
++        """При домакинска победа домакинът качва, гостът сваля рейтинг"""
++        predictor = make_predictor()
++        predictor.elo_ratings[1] = 1500.0
++        predictor.elo_ratings[2] = 1500.0
++
+         home_elo, away_elo = predictor._calculate_elo(1, 2, home_score=2, away_score=0)
+-        
+-        assert home_elo > 1500  # Домакинът трябва да се увеличи
+-        assert away_elo < 1500  # Гостът трябва да намалее
+-    
+-    def test_calculate_elo_draw(self):
+-        """Тест: ELO калкулация при равенство"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        predictor.elo_ratings[1] = 1600
+-        predictor.elo_ratings[2] = 1400
+-        
++
++        assert home_elo > 1500
++        assert away_elo < 1500
++        # Нулева сума: колкото единият качи, толкова другият сваля
++        assert home_elo + away_elo == pytest.approx(3000)
++
++    def test_calculate_elo_draw_favors_underdog(self):
++        """При равенство по-силният губи точки, по-слабият печели"""
++        predictor = make_predictor()
++        predictor.elo_ratings[1] = 1600.0
++        predictor.elo_ratings[2] = 1400.0
++
+         home_elo, away_elo = predictor._calculate_elo(1, 2, home_score=1, away_score=1)
+-        
+-        # При равенство по-силният отбор губи, по-слабият печели
++
+         assert home_elo < 1600
+         assert away_elo > 1400
+-    
++
++    def test_bootstrap_elo_no_double_counting(self):
++        """Един и същи мач не бива да променя рейтингите два пъти"""
++        predictor = make_predictor()
++        finished = make_fixture(fixture_id=555, home_goals=3, away_goals=1, status="FT")
++
++        with patch.object(predictor, "_get_last_fixtures", return_value=[finished]):
++            predictor._bootstrap_elo(1)
++            after_first = dict(predictor.elo_ratings)
++            predictor._bootstrap_elo(2)  # същият мач, от гледната точка на госта
++
++        assert predictor.elo_ratings == after_first
++        assert predictor.elo_ratings[1] > 1500
++
++
++class TestForm:
+     def test_parse_form_valid(self):
+-        """Тест: Парсване на валидна форма"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        points = predictor._parse_form("WWDLW")
+-        assert points == 3 + 3 + 1 + 0 + 3  # 10 точки
+-    
++        assert SmartPredictor._parse_form("WWDLW") == 3 + 3 + 1 + 0 + 3
++
+     def test_parse_form_empty(self):
+-        """Тест: Парсване на празна форма"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        points = predictor._parse_form("")
+-        assert points == 0
+-    
++        assert SmartPredictor._parse_form("") == 0
++
+     def test_parse_form_invalid_characters(self):
+-        """Тест: Парсване на форма с невалидни символи"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        points = predictor._parse_form("WWXYZ")
+-        assert points == 6  # Само W и W се броят
+-    
+-    @patch('predictor.requests.Session.get')
+-    def test_api_call_success(self, mock_get):
+-        """Тест: Успешно API извикване"""
++        assert SmartPredictor._parse_form("WWXYZ") == 6  # броят се само W/D/L
++
++    def test_get_form_score_average(self):
++        predictor = make_predictor()
++        assert predictor._get_form_score("WWDWL") == pytest.approx(2.0)
++        assert predictor._get_form_score("LLLLL") == 0.0
++        assert predictor._get_form_score("") == 1.5  # неутрално при липса на данни
++
++    def test_get_team_form_from_cached_fixtures(self):
++        """Формата се извлича от общия кеш без нови API заявки"""
++        predictor = make_predictor()
++        fixtures = [  # API връща най-новите първи
++            make_fixture(3, home_id=1, away_id=9, home_goals=2, away_goals=0, status="FT"),
++            make_fixture(2, home_id=8, away_id=1, home_goals=1, away_goals=1, status="FT"),
++            make_fixture(1, home_id=1, away_id=7, home_goals=0, away_goals=2, status="FT"),
++        ]
++        with patch.object(predictor, "_get_last_fixtures", return_value=fixtures):
++            form = predictor._get_team_form(1, league_id=39)
++
++        assert form == "LDW"  # хронологично: загуба, равен, победа
++
++
++class TestApiRequests:
++    @patch("predictor.requests.Session.get")
++    def test_request_success(self, mock_get):
+         mock_response = Mock()
+         mock_response.status_code = 200
+-        mock_response.json.return_value = {'response': []}
++        mock_response.json.return_value = {"response": [{"fixture": {"id": 1}}]}
+         mock_get.return_value = mock_response
+-        
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        result = predictor._make_api_call('/fixtures')
+-        
+-        assert result == {'response': []}
++
++        predictor = make_predictor()
++        result = predictor._request("fixtures", {"date": "2026-08-05"})
++
++        assert result == {"response": [{"fixture": {"id": 1}}]}
+         assert mock_get.called
+-    
+-    @patch('predictor.requests.Session.get')
+-    def test_api_call_timeout(self, mock_get):
+-        """Тест: API timeout обработка"""
+-        mock_get.side_effect = requests.Timeout("Connection timeout")
+-        
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        result = predictor._make_api_call('/fixtures')
+-        
+-        assert result is None
+-    
+-    @patch('predictor.requests.Session.get')
+-    def test_api_call_http_error(self, mock_get):
+-        """Тест: HTTP грешка обработка"""
++
++    @patch("predictor.requests.Session.get")
++    def test_request_timeout(self, mock_get):
++        mock_get.side_effect = requests.exceptions.Timeout("Connection timeout")
++
++        predictor = make_predictor()
++        assert predictor._request("fixtures", {}) is None
++
++    @patch("predictor.requests.Session.get")
++    def test_request_http_error(self, mock_get):
+         mock_response = Mock()
+         mock_response.status_code = 500
+-        mock_response.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
++        mock_response.text = "Server Error"
+         mock_get.return_value = mock_response
+-        
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        result = predictor._make_api_call('/fixtures')
+-        
+-        assert result is None
+-    
+-    def test_calculate_probabilities(self):
+-        """Тест: Калкулация на вероятности"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        
+-        # Симулиране на равностоен мач
+-        fixture = {
+-            'teams': {
+-                'home': {'id': 1, 'name': 'Team A'},
+-                'away': {'id': 2, 'name': 'Team B'}
+-            }
+-        }
+-        
+-        predictor.elo_ratings[1] = 1500
+-        predictor.elo_ratings[2] = 1500
+-        
+-        home_stats = {'form': 'WWWWW', 'goals_avg': 2.0, 'yellow_cards_avg': 2.0, 'corners_avg': 5.0}
+-        away_stats = {'form': 'LLLLL', 'goals_avg': 0.5, 'yellow_cards_avg': 3.0, 'corners_avg': 3.0}
+-        
+-        result = predictor._analyze_match(fixture, home_stats, away_stats)
+-        
++
++        predictor = make_predictor()
++        assert predictor._request("fixtures", {}) is None
++
++
++class TestAnalysis:
++    def _analyze(self, predictor):
++        fixture = make_fixture()
++        home_stats = {"form": "WWWWW", "goals_avg": 2.0,
++                      "yellow_cards_avg": 2.0, "corners_avg": 5.0}
++        away_stats = {"form": "LLLLL", "goals_avg": 0.5,
++                      "yellow_cards_avg": 3.0, "corners_avg": 3.0}
++        return predictor._analyze_match(fixture, home_stats, away_stats)
++
++    def test_analyze_match_structure(self):
++        predictor = make_predictor()
++        result = self._analyze(predictor)
++
+         assert result is not None
+-        assert 'probabilities' in result
+-        assert 'prediction' in result
+-        assert result['probabilities']['home'] > result['probabilities']['away']
+-    
++        for key in ("probabilities", "prediction", "kickoff", "time",
++                    "expected_goals", "over_25"):
++            assert key in result
++
++    def test_probabilities_sum_to_100(self):
++        """След нормализацията 1 + X + 2 трябва да е точно 100%"""
++        predictor = make_predictor()
++        result = self._analyze(predictor)
++        probs = result["probabilities"]
++        assert sum(probs.values()) == pytest.approx(100, abs=0.2)
++        assert all(p > 0 for p in probs.values())
++
++    def test_better_form_and_elo_wins(self):
++        """По-висок ELO + по-добра форма => по-висока вероятност за домакина"""
++        predictor = make_predictor()
++        predictor.elo_ratings[1] = 1650.0
++        predictor.elo_ratings[2] = 1450.0
++        result = self._analyze(predictor)
++        assert result["probabilities"]["1"] > result["probabilities"]["2"]
++        assert result["prediction"]["bet"] == "1"
++
++
++class TestMisc:
+     def test_get_stats(self):
+-        """Тест: Получаване на статистики"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        predictor.elo_ratings[1] = 1600
+-        predictor.elo_ratings[2] = 1400
+-        
++        predictor = make_predictor()
++        predictor.elo_ratings[1] = 1600.0
++        predictor.elo_ratings[2] = 1400.0
++
+         stats = predictor.get_stats()
+-        
+-        assert stats['total_teams'] == 2
+-        assert stats['avg_elo'] == 1500.0
+-        assert stats['api_key_configured'] is True
+-        assert stats['system_status'] == 'operational'
+-    
++
++        assert stats["total_teams"] == 2
++        assert stats["avg_elo"] == 1500.0
++        assert stats["api_key_configured"] is True
++        assert stats["system_status"] == "operational"
++
+     def test_league_averages(self):
+-        """Тест: Лигови средни стойности"""
+-        predictor = SmartPredictor(api_key="valid_key_12345")
+-        
+-        # Premier League
++        predictor = make_predictor()
++
+         cards, corners, goals = predictor._get_league_averages(39)
+-        assert cards > 0
+-        assert corners > 0
+-        assert goals > 0
+-        
+-        # Неизвестна лига
++        assert cards > 0 and corners > 0 and goals > 0
++
+         cards, corners, goals = predictor._get_league_averages(99999)
+-        assert cards == 1.8  # Дефолт
+-        assert corners == 4.2  # Дефолт
+-        assert goals == 2.5  # Дефолт
++        assert (cards, corners, goals) == (1.8, 4.2, 2.5)
+ 
+ 
+-if __name__ == '__main__':
+-    pytest.main([__file__, '-v'])
++if __name__ == "__main__":
++    pytest.main([__file__, "-v"])
+diff --git a/utils.py b/utils.py
+index 1cd1a9f..91cd13b 100644
+--- a/utils.py
++++ b/utils.py
+@@ -2,7 +2,6 @@
+ Полезни функции за экспортиране и валидация на данни
+ """
+ import csv
+-from datetime import datetime
+ from typing import List, Dict, Any
+ import logging
+ from io import StringIO
+@@ -13,13 +12,13 @@ logger = logging.getLogger(__name__)
+ def export_predictions_to_csv(predictions: List[Dict[str, Any]]) -> str:
+     """
+     Експортира прогнози в CSV формат
+-    
++
+     Args:
+         predictions: Список с прогнози
+-        
++
+     Returns:
+         CSV строка
+-        
++
+     Пример:
+         csv_content = export_predictions_to_csv(predictions)
+         with open('predictions.csv', 'w') as f:
+@@ -28,7 +27,7 @@ def export_predictions_to_csv(predictions: List[Dict[str, Any]]) -> str:
+     if not predictions:
+         logger.warning("Няма прогнози за експортиране")
+         return ""
+-    
++
+     try:
+         output = StringIO()
+         fieldnames = [
+@@ -40,10 +39,10 @@ def export_predictions_to_csv(predictions: List[Dict[str, Any]]) -> str:
+             'Очаквани картони', 'Очаквани корнери',
+             'Домакин форма', 'Гост форма'
+         ]
+-        
++
+         writer = csv.DictWriter(output, fieldnames=fieldnames)
+         writer.writeheader()
+-        
++
+         for pred in predictions:
+             writer.writerow({
+                 'Време': pred['time'],
+@@ -64,11 +63,11 @@ def export_predictions_to_csv(predictions: List[Dict[str, Any]]) -> str:
+                 'Домакин форма': pred['home_form'],
+                 'Гост форма': pred['away_form']
+             })
+-        
++
+         csv_content = output.getvalue()
+         logger.info(f"✅ Експортирани {len(predictions)} прогнози в CSV")
+         return csv_content
+-        
++
+     except Exception as e:
+         logger.error(f"❌ Грешка при експортиране на CSV: {e}")
+         return ""
+@@ -82,31 +81,31 @@ def filter_predictions(
+ ) -> List[Dict[str, Any]]:
+     """
+     Филтрира прогнози по критерии
+-    
++
+     Args:
+         predictions: Список с прогнози
+         min_confidence: Минимална увереност (0-100)
+         max_confidence: Максимална увереност (0-100)
+         bet_type: Тип прогноза ('1', 'X', '2' или None за всички)
+-        
++
+     Returns:
+         Филтрирани прогнози
+     """
+     filtered = []
+-    
++
+     for pred in predictions:
+         confidence = pred['prediction']['confidence']
+-        
++
+         # Проверка на увереност
+         if not (min_confidence <= confidence <= max_confidence):
+             continue
+-        
++
+         # Проверка на тип прогноза
+         if bet_type and pred['prediction']['bet'] != bet_type:
+             continue
+-        
++
+         filtered.append(pred)
+-    
++
+     logger.info(f"Филтрирани: {len(filtered)} от {len(predictions)} прогнози")
+     return filtered
+ 
+@@ -114,10 +113,10 @@ def filter_predictions(
+ def get_high_confidence_predictions(predictions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+     """
+     Връща прогнози със висока увереност (>=60%)
+-    
++
+     Args:
+         predictions: Список с прогнози
+-        
++
+     Returns:
+         Прогнози със висока увереност
+     """
+@@ -127,10 +126,10 @@ def get_high_confidence_predictions(predictions: List[Dict[str, Any]]) -> List[D
+ def validate_prediction(prediction: Dict[str, Any]) -> bool:
+     """
+     Валидира структурата на прогноза
+-    
++
+     Args:
+         prediction: Прогноза за проверка
+-        
++
+     Returns:
+         True ако валидна, False иначе
+     """
+@@ -138,21 +137,21 @@ def validate_prediction(prediction: Dict[str, Any]) -> bool:
+         'home_team', 'away_team', 'league', 'time',
+         'probabilities', 'prediction', 'expected_goals'
+     }
+-    
++
+     if not isinstance(prediction, dict):
+         return False
+-    
++
+     if not all(key in prediction for key in required_keys):
+         return False
+-    
++
+     # Проверка на вероятности
+     probs = prediction.get('probabilities', {})
+     if not all(p in probs for p in ['1', 'X', '2']):
+         return False
+-    
++
+     # Сума на вероятностите трябва да е ~100
+     prob_sum = sum(probs.values())
+     if not (95 <= prob_sum <= 105):
+         return False
+-    
++
+     return True
